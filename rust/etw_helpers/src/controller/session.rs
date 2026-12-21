@@ -54,7 +54,7 @@ fn wsz_get_existing_session(wsz_session_name: PCWSTR) -> Result<ControlTraceHand
 }
 
 #[repr(C)]
-pub struct EventTraceProperties {
+struct EventTraceProperties {
     props: EVENT_TRACE_PROPERTIES,
     session_name: [u16; 1024],
     file_name: [u16; 1024],
@@ -356,18 +356,8 @@ where
 
         unsafe {
             if recreate_existing_session {
-                let existing_session = wsz_get_existing_session(properties.session_name.as_ptr());
-                if existing_session.is_ok() {
-                    // Stop existing session
-                    drop(existing_session);
-                } else if existing_session.is_err()
-                    && existing_session.as_ref().unwrap_err_unchecked().code()
-                        == crate::error::ETW_SESSION_NOT_FOUND
-                {
-                    // No existing session
-                } else {
-                    // There's be an error, but ignore it and use the error StartTrace returns instead
-                }
+                // Stop any existing session with this name; ignore errors so StartTrace reports them.
+                drop(wsz_get_existing_session(properties.session_name.as_ptr()));
             }
 
             let ptr = &mut properties.props as *mut EVENT_TRACE_PROPERTIES;

@@ -12,7 +12,7 @@
 
 use etw_helpers::consumer::{EtwEventAsyncStream, EtwEventWaiter, EventRecord};
 // The consumer APIs are trait methods, so import the traits. The prelude has them all, including
-// `EventConsumer` (`from_file()`), `EventIteratorAsync` (the lending stream's `next()`),
+// `EventConsumer` (`from_file()`), `EventIteratorAsync` (the lending stream's `next_async()`),
 // and `IntoEventStream` (`into_stream()`).
 use etw_helpers::consumer::prelude::*;
 // `StreamExt` provides the standard stream combinators, such as `fold`.
@@ -38,11 +38,11 @@ async fn read_lending_stream() -> Result<(), etw_helpers::Error> {
     let mut stream = EventConsumer::from_file(FILE_NAME, EtwEventAsyncStream::new())?;
 
     let mut count = 0;
-    // `next().await` waits for the next event, and returns `None` once the whole file has been
-    // read. Each event borrows `stream`, so it can't be kept past this loop iteration (copy it
-    // with `into_owned()` to keep it). That's also why this isn't a `futures::Stream`, whose items
-    // can't borrow from the stream.
-    while let Some(evt) = stream.next().await {
+    // `next_async().await` waits for the next event, and returns `None` once the whole file has
+    // been read. Each event borrows `stream`, so it can't be kept past this loop iteration (copy
+    // it with `into_owned()` to keep it). That's also why this isn't a `futures::Stream`, whose
+    // items can't borrow from the stream.
+    while let Some(evt) = stream.next_async().await {
         count += 1;
         if count <= 3 {
             print_event("lent", &evt);

@@ -301,11 +301,11 @@ pub(crate) use async_owned_waiter_tests;
 /// Generates the tests for the lending async stream (`EtwEventAsyncStream`).
 macro_rules! stream_tests {
     ($backend:literal) => {
-        // Compile-time check: `next()` futures are `Send`, so streams work on multi-threaded
+        // Compile-time check: `next_async()` futures are `Send`, so streams work on multi-threaded
         // executors.
         #[allow(dead_code)]
         fn next_is_send(stream: &mut $crate::consumer::EtwEventAsyncStream) -> impl Send + '_ {
-            $crate::consumer::EventIteratorAsync::next(stream)
+            $crate::consumer::EventIteratorAsync::next_async(stream)
         }
 
         #[tokio::test]
@@ -467,7 +467,8 @@ fn idle_owned_trace<W: EventConsumer>(
     let thread = ProcessTraceHandle::from_session(
         &session.name,
         CallbackObserver {
-            processor: consumer.take_processor(),
+            processor: consumer
+                .take_processor(crate::consumer::event_waiter::sealed::SealedToken::new()),
             returned,
         },
     )?
@@ -613,7 +614,10 @@ pub(crate) fn stop_file_trace<W: Waiter>(
         "{after_stop} events were delivered after stopping"
     );
 
-    let _ = waiter.stop_and_wait();
+    let err = waiter
+        .stop_and_wait()
+        .expect_err("stopping a file trace early should cancel ProcessTrace");
+    assert_eq!(err.code(), crate::error::E_CANCELLED);
     Ok(())
 }
 
@@ -1000,9 +1004,9 @@ pub(crate) async fn iterate_owned_async<W: AsyncIter>(
 
     let mut waiter = EventConsumer::from_file(&file_name, new(16))?;
 
-    // `next()` returns every event, then `None` once ProcessTrace has completed.
+    // `next_async()` returns every event, then `None` once ProcessTrace has completed.
     let mut keywords = Vec::new();
-    while let Some(evt) = waiter.next().await {
+    while let Some(evt) = waiter.next_async().await {
         assert!(matches!(evt, EventRecord::Owned(_)));
         let header = evt.get_event_header();
         if guid_eq(&header.ProviderId, &provider_guid) {
@@ -1055,7 +1059,7 @@ pub(crate) async fn stream_events<S: AsyncIter>(
     session.write(&[1, 1, 1]);
 
     let mut kept = Vec::new();
-    while let Some(evt) = stream.next().await {
+    while let Some(evt) = stream.next_async().await {
         if !guid_eq(&evt.get_event_header().ProviderId, &provider_guid) {
             continue;
         }
@@ -1108,7 +1112,7 @@ pub(crate) async fn stream_ends_when_trace_completes<S: AsyncIter>(
     let mut stream = EventConsumer::from_file(&file_name, new())?;
 
     let mut keywords = Vec::new();
-    while let Some(evt) = stream.next().await {
+    while let Some(evt) = stream.next_async().await {
         let header = evt.get_event_header();
         if guid_eq(&header.ProviderId, &provider_guid) {
             keywords.push(header.EventDescriptor.Keyword);
@@ -1296,26 +1300,33 @@ pub(crate) async fn timed_next_async<W: TimedAsyncIter>(
     backend: &str,
     new: impl Fn(Duration) -> W,
 ) -> Result<(), crate::Error> {
-    // A real-time session that receives no events doesn't block `next()` forever.
+    // A real-time session that receives no events doesn't block `next_async()` forever.
     let session = RealtimeSession::start("TimedNextAsync", backend)?;
     let mut waiter = EventConsumer::from_session(&session.name, new(SHORT))?;
     let start = std::time::Instant::now();
-    assert!(matches!(waiter.next().await, Some(EventOrTimeout::Timeout)));
+    assert!(matches!(
+        waiter.next_async().await,
+        Some(EventOrTimeout::Timeout)
+    ));
     assert!((SHORT..WAIT).contains(&start.elapsed()));
 
-    // Later events still arrive; `next()` times out until they do.
+    // Later events still arrive; `next_async()` times out until they do.
     session.write(&[1]);
     let start = std::time::Instant::now();
     loop {
-        match waiter.next().await.expect("the trace is still running") {
+        match waiter
+            .next_async()
+            .await
+            .expect("the trace is still running")
+        {
             EventOrTimeout::Event(evt) if is_ours(&evt, &session, 1) => break,
             _ => assert!(start.elapsed() < WAIT, "no event received"),
         }
     }
 
-    // Once the trace stops, `next()` returns `None`.
+    // Once the trace stops, `next_async()` returns `None`.
     waiter.stop();
-    while waiter.next().await.is_some() {
+    while waiter.next_async().await.is_some() {
         assert!(start.elapsed() < WAIT, "the trace didn't stop");
     }
 

@@ -130,7 +130,7 @@ async fn profile_stream() -> Result<usize, etw_helpers::Error> {
     // the stream.
     let mut received = 0;
     while received < count {
-        let Some(evt) = stream.next().await else {
+        let Some(evt) = stream.next_async().await else {
             break;
         };
         if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {

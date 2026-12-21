@@ -55,15 +55,13 @@ pub const fn hresult_from_win32(code: WIN32_ERROR) -> HRESULT {
 mod codes {
     use super::*;
     use windows_sys::Win32::Foundation::{
-        ERROR_CANCELLED, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_WMI_INSTANCE_NOT_FOUND,
+        ERROR_CANCELLED, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS,
     };
 
     pub(crate) const S_OK: HRESULT = 0;
     pub(crate) const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as HRESULT;
     pub(crate) const E_CANCELLED: HRESULT = hresult_from_win32(ERROR_CANCELLED);
     pub(crate) const E_INVALID_DATA: HRESULT = hresult_from_win32(ERROR_INVALID_DATA);
-    pub(crate) const ETW_SESSION_NOT_FOUND: HRESULT =
-        hresult_from_win32(ERROR_WMI_INSTANCE_NOT_FOUND);
     // Consumers report that ProcessTrace has completed with this; `EventTrace` replaces it with
     // ProcessTrace's result, so it never reaches callers.
     pub(crate) const E_TRACE_FINISHED: HRESULT = hresult_from_win32(ERROR_NO_MORE_ITEMS);

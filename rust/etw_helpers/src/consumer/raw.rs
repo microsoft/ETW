@@ -10,15 +10,14 @@ use alloc::sync::Arc;
 use core::future::Future;
 #[cfg(feature = "futures")]
 use core::pin::Pin;
-use core::task::Waker;
 #[cfg(feature = "futures")]
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
 
 use crate::consumer::event_record::{EventRecord, EventRecordOwned};
-use crate::consumer::event_waiter::sealed::{Connect, Next, NextOwned, Wait};
+use crate::consumer::event_waiter::sealed::{Connect, Next, NextOwned, SealedToken, Wait};
 #[cfg(feature = "futures")]
 use crate::consumer::event_waiter::sealed::{NextAsync, NextOwnedAsync, PollNextOwned, WaitAsync};
 use crate::consumer::event_waiter::{EventOrTimeout, OwnedIter, WithTimeout, call_or_cancel};
@@ -31,6 +30,43 @@ fn register_waker(slot: &mut Option<Waker>, cx: &Context<'_>) {
     match slot {
         Some(w) if w.will_wake(cx.waker()) => {}
         slot => *slot = Some(cx.waker().clone()),
+    }
+}
+
+// A panicking `Waker` must not unwind across ETW's `extern "system"` callback (which aborts the
+// process) or skip waiting for a lent event to be released.
+#[cfg(feature = "futures")]
+fn wake_waker(waker: Waker) -> Result<(), alloc::boxed::Box<dyn core::any::Any + Send>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || waker.wake()))
+}
+
+#[cfg(feature = "futures")]
+struct ClearLentWaker<'a> {
+    shared: &'a Lock<LentState>,
+    registered: bool,
+}
+
+#[cfg(feature = "futures")]
+impl Drop for ClearLentWaker<'_> {
+    fn drop(&mut self) {
+        if self.registered {
+            self.shared.lock().waker = None;
+        }
+    }
+}
+
+#[cfg(feature = "futures")]
+struct ClearOwnedWaker<'a> {
+    shared: &'a Lock<OwnedState>,
+    registered: bool,
+}
+
+#[cfg(feature = "futures")]
+impl Drop for ClearOwnedWaker<'_> {
+    fn drop(&mut self) {
+        if self.registered {
+            self.shared.lock().waker = None;
+        }
     }
 }
 
@@ -53,6 +89,7 @@ enum Slot {
 
 struct LentState {
     slot: Slot,
+    #[cfg(feature = "futures")]
     waker: Option<Waker>,
     // ProcessTrace has completed (the processor was dropped).
     finished: bool,
@@ -77,10 +114,19 @@ impl EventProcessor for LentProcessor {
         }
         state.slot = Slot::Ready(core::ptr::from_ref(evt));
         self.shared.notify_all();
+        #[cfg(feature = "futures")]
         if let Some(waker) = state.waker.take() {
             drop(state);
-            waker.wake();
+            let wake_panicked = wake_waker(waker).is_err();
             state = self.shared.lock();
+            // If waking failed and nobody took the event while the lock was released, reclaim the
+            // slot and cancel rather than blocking indefinitely with a dead task. If the waiter
+            // already transitioned the slot to `Lent`, fall through to `wait_while` so the pointer
+            // stays valid until released.
+            if wake_panicked && matches!(state.slot, Slot::Ready(_)) {
+                state.slot = Slot::Empty;
+                return Err(E_CANCELLED.into_error());
+            }
         }
 
         // `evt` is only valid until this callback returns, so wait for the waiter to release it.
@@ -98,14 +144,21 @@ impl EventProcessor for LentProcessor {
 
 impl Drop for LentProcessor {
     fn drop(&mut self) {
+        #[cfg(feature = "futures")]
         let waker = {
             let mut state = self.shared.lock();
             state.finished = true;
             self.shared.notify_all();
             state.waker.take()
         };
+        #[cfg(not(feature = "futures"))]
+        {
+            self.shared.lock().finished = true;
+            self.shared.notify_all();
+        }
+        #[cfg(feature = "futures")]
         if let Some(waker) = waker {
-            waker.wake();
+            let _ = wake_waker(waker);
         }
     }
 }
@@ -161,6 +214,7 @@ impl Default for EtwEventWaiter {
     fn default() -> Self {
         let shared = Arc::new(Lock::new(LentState {
             slot: Slot::Empty,
+            #[cfg(feature = "futures")]
             waker: None,
             finished: false,
             waiter_dropped: false,
@@ -263,6 +317,10 @@ impl EtwEventWaiter {
         // A timeout that overflows `Instant` never expires.
         let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
         let mut delay: Option<futures_timer::Delay> = None;
+        let mut waker_guard = ClearLentWaker {
+            shared: &self.shared,
+            registered: false,
+        };
 
         core::future::poll_fn(|cx| {
             {
@@ -272,13 +330,23 @@ impl EtwEventWaiter {
                         state.slot = Slot::Released(E_CANCELLED);
                         self.shared.notify_all();
                         register_waker(&mut state.waker, cx);
+                        waker_guard.registered = true;
                     }
                     Slot::Ready(evt) => {
                         state.slot = Slot::Lent;
+                        state.waker = None;
+                        waker_guard.registered = false;
                         return Poll::Ready(Received::Event(EventPtr(evt)));
                     }
-                    _ if state.finished => return Poll::Ready(Received::Finished),
-                    _ => register_waker(&mut state.waker, cx),
+                    _ if state.finished => {
+                        state.waker = None;
+                        waker_guard.registered = false;
+                        return Poll::Ready(Received::Finished);
+                    }
+                    _ => {
+                        register_waker(&mut state.waker, cx);
+                        waker_guard.registered = true;
+                    }
                 }
             }
 
@@ -297,21 +365,43 @@ impl EtwEventWaiter {
         })
         .await
     }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        let mut state = self.shared.lock();
+        #[cfg(feature = "futures")]
+        {
+            state.waker = None;
+        }
+        if matches!(state.slot, Slot::Ready(_) | Slot::Lent) {
+            state.slot = Slot::Released(E_CANCELLED);
+            self.shared.notify_all();
+        }
+    }
 }
 
 impl Drop for EtwEventWaiter {
     fn drop(&mut self) {
         // Releases a callback blocked on a lent event, which then stops the trace.
-        self.shared.lock().waiter_dropped = true;
+        let mut state = self.shared.lock();
+        state.waiter_dropped = true;
+        #[cfg(feature = "futures")]
+        {
+            state.waker = None;
+        }
         self.shared.notify_all();
     }
 }
 
 impl Connect for EtwEventWaiter {
-    fn take_processor(&mut self) -> impl EventProcessor + 'static + use<> {
+    fn take_processor(&mut self, _: SealedToken) -> impl EventProcessor + 'static + use<> {
         self.processor
             .take()
             .expect("the trace was already started")
+    }
+
+    fn cancel(&mut self, _: SealedToken) {
+        EtwEventWaiter::cancel(self);
     }
 }
 
@@ -431,16 +521,16 @@ impl Drop for Reply<'_> {
 /// A lending async stream of ETW events. With the `futures` feature. Start the trace with
 /// [`EventConsumer::from_file`](crate::consumer::EventConsumer::from_file) or
 /// [`from_session`](crate::consumer::EventConsumer::from_session), and read events with
-/// [`EventIteratorAsync::next`](crate::consumer::EventIteratorAsync::next).
+/// [`EventIteratorAsync::next_async`](crate::consumer::EventIteratorAsync::next_async).
 ///
 /// Each event borrows the stream mutably, and the ETW callback thread stays blocked until that
-/// borrow ends. Holding an event across the next call to `next()` is therefore a compile error:
+/// borrow ends. Holding an event across the next call to `next_async()` is therefore a compile error:
 ///
 /// ```compile_fail
 /// # use etw_helpers::consumer::{EtwEventAsyncStream, EventIteratorAsync};
 /// # async fn f(stream: &mut EtwEventAsyncStream) {
-/// let first = stream.next().await;
-/// let second = stream.next().await; // error[E0499]: cannot borrow `*stream` as mutable more than once
+/// let first = stream.next_async().await;
+/// let second = stream.next_async().await; // error[E0499]: cannot borrow `*stream` as mutable more than once
 /// drop(first);
 /// # }
 /// ```
@@ -468,8 +558,12 @@ impl EtwEventAsyncStream {
 
 #[cfg(feature = "futures")]
 impl Connect for EtwEventAsyncStream {
-    fn take_processor(&mut self) -> impl EventProcessor + 'static + use<> {
-        self.waiter.take_processor()
+    fn take_processor(&mut self, token: SealedToken) -> impl EventProcessor + 'static + use<> {
+        self.waiter.take_processor(token)
+    }
+
+    fn cancel(&mut self, _: SealedToken) {
+        self.waiter.cancel();
     }
 }
 
@@ -504,6 +598,7 @@ impl NextAsync for EtwEventAsyncStream {
 struct OwnedState {
     queue: VecDeque<EventRecordOwned>,
     capacity: usize,
+    #[cfg(feature = "futures")]
     waker: Option<Waker>,
     // ProcessTrace has completed (the processor was dropped).
     finished: bool,
@@ -531,9 +626,10 @@ impl EventProcessor for OwnedProcessor {
         state.queue.push_back(evt);
         let capacity = state.capacity;
         self.shared.notify_all();
+        #[cfg(feature = "futures")]
         if let Some(waker) = state.waker.take() {
             drop(state);
-            waker.wake();
+            let _ = wake_waker(waker);
             if capacity != 0 {
                 return Ok(());
             }
@@ -554,14 +650,21 @@ impl EventProcessor for OwnedProcessor {
 
 impl Drop for OwnedProcessor {
     fn drop(&mut self) {
+        #[cfg(feature = "futures")]
         let waker = {
             let mut state = self.shared.lock();
             state.finished = true;
             self.shared.notify_all();
             state.waker.take()
         };
+        #[cfg(not(feature = "futures"))]
+        {
+            self.shared.lock().finished = true;
+            self.shared.notify_all();
+        }
+        #[cfg(feature = "futures")]
         if let Some(waker) = waker {
-            waker.wake();
+            let _ = wake_waker(waker);
         }
     }
 }
@@ -590,6 +693,7 @@ impl EtwEventWaiterOwned {
         let shared = Arc::new(Lock::new(OwnedState {
             queue: VecDeque::with_capacity(event_buffer_count.max(1)),
             capacity: event_buffer_count,
+            #[cfg(feature = "futures")]
             waker: None,
             finished: false,
             cancelled: false,
@@ -638,18 +742,27 @@ impl EtwEventWaiterOwned {
         // A timeout that overflows `Instant` never expires.
         let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
         let mut delay: Option<futures_timer::Delay> = None;
+        let mut waker_guard = ClearOwnedWaker {
+            shared: &self.shared,
+            registered: false,
+        };
 
         core::future::poll_fn(|cx| {
             {
                 let mut state = self.shared.lock();
                 if let Some(evt) = state.queue.pop_front() {
+                    state.waker = None;
+                    waker_guard.registered = false;
                     self.shared.notify_all();
                     return Poll::Ready(Received::Event(evt));
                 }
                 if state.finished {
+                    state.waker = None;
+                    waker_guard.registered = false;
                     return Poll::Ready(Received::Finished);
                 }
                 register_waker(&mut state.waker, cx);
+                waker_guard.registered = true;
             }
 
             if let Some(deadline) = deadline {
@@ -674,6 +787,10 @@ impl EtwEventWaiterOwned {
         let mut state = self.shared.lock();
         state.cancelled = true;
         state.queue.clear();
+        #[cfg(feature = "futures")]
+        {
+            state.waker = None;
+        }
         self.shared.notify_all();
     }
 }
@@ -685,10 +802,14 @@ impl Drop for EtwEventWaiterOwned {
 }
 
 impl Connect for EtwEventWaiterOwned {
-    fn take_processor(&mut self) -> impl EventProcessor + 'static + use<> {
+    fn take_processor(&mut self, _: SealedToken) -> impl EventProcessor + 'static + use<> {
         self.processor
             .take()
             .expect("the trace was already started")
+    }
+
+    fn cancel(&mut self, _: SealedToken) {
+        EtwEventWaiterOwned::cancel(self);
     }
 }
 
@@ -821,5 +942,155 @@ mod tests {
         trace: crate::consumer::EventTrace<crate::consumer::EtwEventWaiterOwned>,
     ) -> impl Send {
         crate::consumer::IntoEventStream::into_stream(trace)
+    }
+
+    // Overflowing timeouts (such as `Duration::MAX`) must be treated as infinite, never panicking.
+    #[cfg(feature = "futures")]
+    #[tokio::test]
+    async fn async_max_duration_timeout_does_not_panic() -> Result<(), crate::Error> {
+        use core::time::Duration;
+
+        use super::{EtwEventAsyncStream, EtwEventWaiter};
+        use crate::consumer::{
+            EventConsumer, EventIteratorAsync, EventOrTimeout, EventWaiterAsync,
+        };
+
+        let (file_name, _) =
+            crate::consumer::shared_tests::write_events_to_file("MaxTimeout", "Raw", 1)?;
+
+        let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+        waiter
+            .wait_for_single_event_async_timeout(Duration::MAX, |evt| {
+                assert!(matches!(evt, EventOrTimeout::Event(_)));
+                false
+            })
+            .await?;
+        let _ = waiter.stop_and_wait();
+
+        let mut stream = EventConsumer::from_file(
+            &file_name,
+            EtwEventAsyncStream::new_with_timeout(Duration::MAX),
+        )?;
+        assert!(matches!(
+            stream.next_async().await,
+            Some(EventOrTimeout::Event(_))
+        ));
+        let _ = stream.stop_and_wait();
+
+        Ok(())
+    }
+
+    // Calling `EventTrace::stop()` on a log file must unblock a callback waiting on a lent event
+    // or a full owned queue so ProcessTrace exits immediately without another receive or drop.
+    #[test]
+    fn stop_file_trace_unblocks_blocked_callbacks() -> Result<(), crate::Error> {
+        use core::time::Duration;
+
+        use super::EtwEventWaiter;
+        use crate::consumer::{EventConsumer, EventIterator};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        let (file_name, _) =
+            crate::consumer::shared_tests::write_events_to_file("StopUnblocks", "Raw", 200)?;
+
+        // Lent: take one event (leaving `slot == Slot::Lent`), then stop without calling `next()`.
+        let mut lent = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+        assert!(lent.next().is_some());
+        lent.stop();
+        assert_eq!(lent.wait_finished(WAIT), Some(crate::error::E_CANCELLED));
+        let _ = lent.stop_and_wait();
+
+        // Owned: capacity 1 fills immediately and blocks `OwnedProcessor`; stop must unblock it.
+        let mut owned = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(1))?;
+        assert!(owned.next().is_some());
+        owned.stop();
+        assert_eq!(owned.wait_finished(WAIT), Some(crate::error::E_CANCELLED));
+        let _ = owned.stop_and_wait();
+
+        Ok(())
+    }
+
+    // With `prelude::*` in scope, `next()` and `next_async()` on an owned waiter are unambiguous.
+    #[cfg(feature = "futures")]
+    #[tokio::test]
+    async fn prelude_owned_next_is_unambiguous() -> Result<(), crate::Error> {
+        use super::EtwEventWaiter;
+        use crate::consumer::prelude::*;
+
+        let (file_name, _) =
+            crate::consumer::shared_tests::write_events_to_file("PreludeNext", "Raw", 2)?;
+
+        let mut trace = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+        assert!(trace.next().is_some());
+        assert!(trace.next_async().await.is_some());
+        let _ = trace.stop_and_wait();
+        Ok(())
+    }
+
+    // A panicking `Waker` must neither unwind out of `on_event_raw` nor leave a dangling pointer
+    // in `Slot::Ready`, and dropping a pending future must unregister its `Waker`.
+    #[cfg(feature = "futures")]
+    #[test]
+    fn panicking_and_cancelled_wakers_are_safe() {
+        use alloc::sync::Arc;
+        use alloc::task::Wake;
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+
+        use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+
+        use super::{EtwEventWaiter, Slot};
+        use crate::consumer::event_waiter::sealed::{Connect, SealedToken};
+        use crate::consumer::processtrace::EventProcessor;
+
+        struct PanickingWake;
+        impl Wake for PanickingWake {
+            fn wake(self: Arc<Self>) {
+                panic!("waker panicked");
+            }
+        }
+
+        // Lent: panicking waker cancels cleanly and clears Slot::Ready (no dangling pointer).
+        let mut lent = EtwEventWaiter::new();
+        let processor = lent.take_processor(SealedToken::new());
+        let waker = Waker::from(Arc::new(PanickingWake));
+        {
+            let mut fut = pin!(lent.receive_async(None));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Deliver while the future is suspended with the panicking waker registered.
+            let record = EVENT_RECORD::default();
+            let err = processor.on_event_raw(&record).unwrap_err();
+            assert_eq!(err.code(), crate::error::E_CANCELLED);
+        }
+        assert!(matches!(lent.shared.lock().slot, Slot::Empty));
+
+        // Lent: dropping a pending future clears the registered waker.
+        let mut lent2 = EtwEventWaiter::new();
+        let shared2 = lent2.shared.clone();
+        let waker_arc = Arc::new(PanickingWake);
+        {
+            let waker2 = Waker::from(waker_arc.clone());
+            let mut fut = pin!(lent2.receive_async(None));
+            let mut cx = Context::from_waker(&waker2);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(shared2.lock().waker.is_some());
+        }
+        assert!(shared2.lock().waker.is_none());
+        assert_eq!(Arc::strong_count(&waker_arc), 1);
+
+        // Owned: panicking waker does not unwind out of `on_event_raw`, and drop clears waker.
+        let mut owned = EtwEventWaiter::new_owned_events(4);
+        let owned_proc = owned.take_processor(SealedToken::new());
+        let waker3 = Waker::from(Arc::new(PanickingWake));
+        {
+            let mut fut = pin!(owned.receive_async(None));
+            let mut cx = Context::from_waker(&waker3);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            let record = EVENT_RECORD::default();
+            owned_proc.on_event_raw(&record).unwrap();
+        }
+        assert!(owned.shared.lock().waker.is_none());
     }
 }

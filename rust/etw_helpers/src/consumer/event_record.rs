@@ -202,7 +202,7 @@ impl<'a> EventRecord<'a> {
         if evt.is_null() || !evt.is_aligned() {
             Err(crate::Error::from_hresult(crate::error::E_UNEXPECTED)) //TODO
         } else {
-            Ok(EventRecord::<'static>::Raw(unsafe { &*evt }))
+            Ok(EventRecord::<'a>::Raw(unsafe { &*evt }))
         }
     }
 
@@ -232,6 +232,15 @@ impl<'a> EventRecord<'a> {
             EventRecord::Owned(evt) => EventRecord::Owned(evt),
             EventRecord::Raw(evt) => EventRecord::Owned(EventRecordOwned::from_raw(evt)),
             EventRecord::Serialized(evt) => EventRecord::Serialized(evt),
+        }
+    }
+
+    /// Creates an `'static` copy of this event without consuming it.
+    pub fn to_owned(&self) -> EventRecord<'static> {
+        match self {
+            EventRecord::Owned(evt) => EventRecord::Owned(evt.clone()),
+            EventRecord::Raw(evt) => EventRecord::Owned(EventRecordOwned::from_raw(evt)),
+            EventRecord::Serialized(evt) => EventRecord::Serialized(evt.clone()),
         }
     }
 
@@ -341,11 +350,7 @@ impl<'a> ToOwned for EventRecord<'a> {
     type Owned = EventRecord<'a>;
 
     fn to_owned(&self) -> <EventRecord<'a> as ToOwned>::Owned {
-        match self {
-            EventRecord::Owned(evt) => EventRecord::Owned(evt.clone()),
-            EventRecord::Raw(evt) => EventRecord::Owned(EventRecordOwned::from_raw(evt)),
-            EventRecord::Serialized(evt) => EventRecord::Serialized(evt.clone()),
-        }
+        EventRecord::to_owned(self)
     }
 }
 
@@ -361,11 +366,18 @@ impl EventRecordOwned {
             unsafe { raw_slice(evt.UserData as *const u8, evt.UserDataLength as usize) };
 
         // Size the buffer exactly, so it is allocated once and `into_boxed_slice` doesn't reallocate.
-        let user_data_offset: usize = raw_exdi
+        let ext_len: usize = raw_exdi
             .iter()
-            .map(|exdi| EXT_ITEM_HEADER_LEN + padded_ext_data_len(exdi.DataSize as usize))
+            .map(|exdi| {
+                let data_len = if exdi.DataPtr == 0 {
+                    0
+                } else {
+                    exdi.DataSize as usize
+                };
+                EXT_ITEM_HEADER_LEN + padded_ext_data_len(data_len)
+            })
             .sum();
-        let mut data = Vec::with_capacity(user_data_offset + user_data.len());
+        let mut data = Vec::with_capacity(ext_len + user_data.len());
         for exdi in raw_exdi {
             let item_data = unsafe { raw_slice(exdi.DataPtr as *const u8, exdi.DataSize as usize) };
             push_ext_item(
@@ -376,6 +388,7 @@ impl EventRecordOwned {
                 item_data,
             );
         }
+        let user_data_offset = data.len();
         data.extend_from_slice(user_data);
         debug_assert_eq!(data.len(), data.capacity());
 
@@ -444,15 +457,11 @@ impl<'a, 'evt> ExtendedDataItemIterator<'a, 'evt> {
     fn next_with_reserved1(&mut self) -> Option<(u16, ExtendedDataItem<'a>)> {
         match self.evt {
             EventRecord::Raw(evt) => unsafe {
-                if self.index >= evt.ExtendedDataCount as usize {
-                    return None;
-                }
-
-                let items = core::slice::from_raw_parts(
+                let items = raw_slice(
                     evt.ExtendedData as *const EVENT_HEADER_EXTENDED_DATA_ITEM,
                     evt.ExtendedDataCount as usize,
                 );
-                let exdi = &items[self.index];
+                let exdi = items.get(self.index)?;
                 self.index += 1;
                 let exdi_data = raw_slice(exdi.DataPtr as *const u8, exdi.DataSize as usize);
 
@@ -658,5 +667,46 @@ mod tests {
                 .expect("malformed bytes were accepted");
             assert_eq!(err.code(), crate::error::E_INVALID_DATA);
         }
+    }
+
+    #[test]
+    fn null_extended_data_pointers() {
+        let mut user_data = [10u8, 20, 30, 40];
+
+        // Null ExtendedData pointer with non-zero count must not UB or panic.
+        let mut record = raw_record(&mut [], &mut user_data);
+        record.ExtendedData = core::ptr::null_mut();
+        record.ExtendedDataCount = 2;
+        let raw = EventRecord::from_ref(&record);
+        assert_eq!(raw.get_extended_data_items().count(), 0);
+        assert_eq!(raw.to_owned().get_user_data(), &user_data);
+
+        // Null item DataPtr with non-zero DataSize must not corrupt user_data_offset.
+        let mut ext = [EVENT_HEADER_EXTENDED_DATA_ITEM {
+            ExtType: 1,
+            DataSize: 16,
+            DataPtr: 0,
+            ..Default::default()
+        }];
+        let record = raw_record(&mut ext, &mut user_data);
+        let owned = EventRecord::from_ref(&record).into_owned();
+        let items: Vec<_> = owned.get_extended_data_items().collect();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].data.is_empty());
+        assert_eq!(owned.get_user_data(), &user_data);
+    }
+
+    #[test]
+    fn to_owned_returns_static() {
+        let owned: EventRecord<'static> = {
+            let mut user_data = [1u8, 2, 3];
+            let record = raw_record(&mut [], &mut user_data);
+            let raw = EventRecord::from_ref(&record);
+            // `ToOwned` trait impl still works alongside the inherent `'static`-returning method.
+            let via_trait = alloc::borrow::ToOwned::to_owned(&raw);
+            assert_eq!(via_trait.get_user_data(), &[1, 2, 3]);
+            raw.to_owned()
+        };
+        assert_eq!(owned.get_user_data(), &[1, 2, 3]);
     }
 }

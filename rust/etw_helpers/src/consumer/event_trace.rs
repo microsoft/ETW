@@ -3,6 +3,7 @@ use core::time::Duration;
 
 #[cfg(feature = "futures")]
 use crate::consumer::event_waiter::IntoEventStream;
+use crate::consumer::event_waiter::sealed::{Connect, SealedToken};
 use crate::consumer::event_waiter::{
     EventIterator, EventIteratorAsync, EventOrTimeout, EventWaiter, EventWaiterAsync,
 };
@@ -31,11 +32,18 @@ impl<C> EventTrace<C> {
     }
 
     /// Stops the trace without waiting for the background thread. A log file's remaining events
-    /// aren't delivered (except one ETW may already be delivering); for a real-time session, events
-    /// already buffered still are. Either way, the consumer then reports the end of the trace as
-    /// usual. Does nothing if the trace has already stopped.
-    pub fn stop(&mut self) {
+    /// aren't delivered, and any callback currently waiting on the consumer is unblocked so
+    /// ProcessTrace can exit immediately; for a real-time session, events already buffered still
+    /// are. Either way, the consumer then reports the end of the trace as usual. Does nothing if
+    /// the trace has already stopped.
+    pub fn stop(&mut self)
+    where
+        C: Connect,
+    {
         self.thread.stop();
+        if self.thread.is_file() {
+            self.consumer.cancel(SealedToken::new());
+        }
     }
 
     // Waits up to `timeout` for ProcessTrace to return, and returns its result.
@@ -194,8 +202,8 @@ impl<C: EventIteratorAsync> EventIteratorAsync for EventTrace<C> {
     where
         C: 'a;
 
-    fn next(&mut self) -> impl Future<Output = Option<C::Item<'_>>> {
-        EventIteratorAsync::next(&mut self.consumer)
+    fn next_async(&mut self) -> impl Future<Output = Option<C::Item<'_>>> {
+        EventIteratorAsync::next_async(&mut self.consumer)
     }
 }
 impl<C: IntoIterator> IntoIterator for EventTrace<C> {

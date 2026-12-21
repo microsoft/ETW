@@ -49,7 +49,7 @@ The consumers' APIs are trait methods, so import the traits (`use etw_helpers::c
 |---|---|---|
 | `EventConsumer` | `from_file()` / `from_session()`, which start a trace and return an `EventTrace` | every consumer |
 | `EventIterator` | lending `next()` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
-| `EventIteratorAsync` | lending `async` `next()` | `EtwEventAsyncStream`, `EtwEventWaiterOwned` (with `futures`) |
+| `EventIteratorAsync` | lending `async` `next_async()` | `EtwEventAsyncStream`, `EtwEventWaiterOwned` (with `futures`) |
 | `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
 | `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
 | `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | `EtwEventWaiterOwned` (with `futures`) |
@@ -155,7 +155,7 @@ for evt in waiter {
 
 ### Async
 
-With the `futures` feature, `EtwEventAsyncStream` offers the same lending `next()` as an `async fn`
+With the `futures` feature, `EtwEventAsyncStream` offers a lending `next_async()` as an `async fn`
 (`EventIteratorAsync`), and `EtwEventWaiter` offers the closure API (`EventWaiterAsync`, plus blocking versions
 through `EventWaiter`). `EtwEventWaiter::new_owned_events(n)` queues copies, and `into_stream()`
 (`IntoEventStream`) turns it into a `futures::Stream`.
@@ -168,7 +168,7 @@ use etw_helpers::consumer::EtwEventAsyncStream;
 
 let mut stream = EventConsumer::from_file("trace.etl", EtwEventAsyncStream::new())?;
 
-while let Some(evt) = stream.next().await {
+while let Some(evt) = stream.next_async().await {
     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 }
 

@@ -15,12 +15,27 @@ pub(crate) mod sealed {
     use crate::consumer::event_waiter::EventOrTimeout;
     use crate::consumer::processtrace::EventProcessor;
 
+    /// Unnameable outside the crate; prevents external code from invoking sealed trait methods
+    /// directly through public supertrait bounds such as `C: EventConsumer`.
+    pub struct SealedToken(());
+
+    impl SealedToken {
+        pub(crate) const fn new() -> Self {
+            SealedToken(())
+        }
+    }
+
     /// Connects a consumer to a trace.
     pub trait Connect {
         /// Takes the processor that delivers events to `self`. Called once, when
         /// [`EventConsumer::from_file`](crate::consumer::EventConsumer::from_file) or
         /// [`from_session`](crate::consumer::EventConsumer::from_session) starts the trace.
-        fn take_processor(&mut self) -> impl EventProcessor + 'static + use<Self>;
+        fn take_processor(&mut self, _: SealedToken) -> impl EventProcessor + 'static + use<Self>;
+
+        /// Cancels the consumer and unblocks any ETW callback currently waiting on it. Used when
+        /// stopping a log-file trace so ProcessTrace can reach `BufferCallback` and exit without
+        /// waiting for another receive or drop.
+        fn cancel(&mut self, _: SealedToken);
     }
 
     /// Waits for the next event and passes it to `f`. If `timeout` passes first, passes
@@ -132,8 +147,11 @@ pub trait EventConsumer: sealed::Connect + Sized {
     /// Opens the log file `file_name` and starts reading it on a background thread, delivering
     /// its events to `consumer`.
     fn from_file(file_name: &str, mut consumer: Self) -> Result<EventTrace<Self>, crate::Error> {
-        let thread =
-            ProcessTraceHandle::from_file(file_name, consumer.take_processor())?.process_trace()?;
+        let thread = ProcessTraceHandle::from_file(
+            file_name,
+            consumer.take_processor(sealed::SealedToken::new()),
+        )?
+        .process_trace()?;
         Ok(EventTrace::new(consumer, thread))
     }
 
@@ -143,8 +161,11 @@ pub trait EventConsumer: sealed::Connect + Sized {
         session_name: &str,
         mut consumer: Self,
     ) -> Result<EventTrace<Self>, crate::Error> {
-        let thread = ProcessTraceHandle::from_session(session_name, consumer.take_processor())?
-            .process_trace()?;
+        let thread = ProcessTraceHandle::from_session(
+            session_name,
+            consumer.take_processor(sealed::SealedToken::new()),
+        )?
+        .process_trace()?;
         Ok(EventTrace::new(consumer, thread))
     }
 }
@@ -329,8 +350,8 @@ pub trait EventIterator {
 ///
 /// This is deliberately not a `futures::Stream`, whose items can't borrow from the stream.
 pub trait EventIteratorAsync {
-    /// What [`next`](Self::next) returns: [`EventRecord`], or [`EventOrTimeout`] for consumers
-    /// created with `new_with_timeout`.
+    /// What [`next_async`](Self::next_async) returns: [`EventRecord`], or [`EventOrTimeout`] for
+    /// consumers created with `new_with_timeout`.
     type Item<'a>
     where
         Self: 'a;
@@ -339,8 +360,9 @@ pub trait EventIteratorAsync {
     /// their timeout, then returns [`EventOrTimeout::Timeout`]). Returns `None` once there are no
     /// more events.
     ///
-    /// The returned event borrows `self`, so it must be dropped before calling `next()` again.
-    fn next(&mut self) -> impl Future<Output = Option<Self::Item<'_>>>;
+    /// The returned event borrows `self`, so it must be dropped before calling `next_async()`
+    /// again.
+    fn next_async(&mut self) -> impl Future<Output = Option<Self::Item<'_>>>;
 }
 
 /// Converts a consumer of owned events into a [`futures_core::Stream`] of its events. With the
@@ -461,7 +483,7 @@ impl<T: sealed::NextAsync> EventIteratorAsync for T {
     where
         T: 'a;
 
-    async fn next(&mut self) -> Option<EventRecord<'_>> {
+    async fn next_async(&mut self) -> Option<EventRecord<'_>> {
         self.next_timeout_async(None).await.map(untimed_event)
     }
 }
@@ -519,8 +541,15 @@ impl<C> WithTimeout<C> {
 }
 
 impl<C: sealed::Connect> sealed::Connect for WithTimeout<C> {
-    fn take_processor(&mut self) -> impl EventProcessor + 'static + use<C> {
-        self.consumer.take_processor()
+    fn take_processor(
+        &mut self,
+        token: sealed::SealedToken,
+    ) -> impl EventProcessor + 'static + use<C> {
+        self.consumer.take_processor(token)
+    }
+
+    fn cancel(&mut self, token: sealed::SealedToken) {
+        self.consumer.cancel(token);
     }
 }
 
@@ -588,7 +617,7 @@ impl<C: sealed::NextAsync> EventIteratorAsync for WithTimeout<C> {
     where
         C: 'a;
 
-    fn next(&mut self) -> impl Future<Output = Option<EventOrTimeout<'_>>> {
+    fn next_async(&mut self) -> impl Future<Output = Option<EventOrTimeout<'_>>> {
         self.consumer.next_timeout_async(Some(self.timeout))
     }
 }
