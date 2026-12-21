@@ -65,7 +65,7 @@ const SPIN_LIMIT: u32 = 6;
 // Calls `attempt` until it returns `Some`, spinning with exponential backoff in between, and
 // gives up with `None` after `SPIN_LIMIT` doublings. Handing an event to another thread usually
 // takes well under a microsecond, while blocking costs a thread sleep and wake on each side.
-#[cfg(any(feature = "crossbeam", feature = "flume", feature = "futures"))]
+#[cfg(feature = "futures")]
 pub(crate) fn spin<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     for step in 0..=SPIN_LIMIT {
         if let Some(output) = attempt() {

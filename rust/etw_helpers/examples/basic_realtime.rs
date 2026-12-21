@@ -15,7 +15,6 @@
 
 use std::time::{Duration, Instant};
 
-// `EtwEventWaiter` uses the default backend, `Raw`; see `basic_sync.rs` for choosing another.
 use etw_helpers::consumer::EtwEventWaiter;
 // The consumer APIs are trait methods, so import the traits: `EventConsumer` provides
 // `from_session()`, `EventIterator` provides `next()`, and `EventWaiter` provides

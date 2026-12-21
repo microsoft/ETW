@@ -1,7 +1,7 @@
 use core::future::Future;
 use core::time::Duration;
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 use crate::consumer::event_waiter::IntoEventStream;
 use crate::consumer::event_waiter::{
     EventIterator, EventIteratorAsync, EventOrTimeout, EventWaiter, EventWaiterAsync,
@@ -230,28 +230,28 @@ impl<I: Iterator> Iterator for EventTraceIntoIter<I> {
     }
 }
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 impl<C: IntoEventStream> IntoEventStream for EventTrace<C> {
     type Item = C::Item;
 
     /// The stream owns the trace, and dropping it stops the trace.
-    fn into_stream(self) -> impl futures::Stream<Item = C::Item> {
+    fn into_stream(self) -> impl futures_core::Stream<Item = C::Item> {
         TraceStream {
-            stream: Box::pin(self.consumer.into_stream()),
+            stream: alloc::boxed::Box::pin(self.consumer.into_stream()),
             _thread: self.thread,
         }
     }
 }
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 struct TraceStream<S> {
     // Declared first, so it's dropped before the trace is stopped.
-    stream: core::pin::Pin<Box<S>>,
+    stream: core::pin::Pin<alloc::boxed::Box<S>>,
     _thread: ProcessTraceThread,
 }
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
-impl<S: futures::Stream> futures::Stream for TraceStream<S> {
+#[cfg(feature = "futures")]
+impl<S: futures_core::Stream> futures_core::Stream for TraceStream<S> {
     type Item = S::Item;
 
     fn poll_next(

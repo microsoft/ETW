@@ -10,9 +10,6 @@
 //! with Windows Performance Recorder (`wpr`). If the file doesn't exist, opening it fails and the
 //! example exits with that error.
 
-// `EtwEventWaiter` uses the default backend, `Raw`, which needs no channel crate. To use another
-// one, name it, e.g. `EtwEventWaiter::<Crossbeam>::new()` (with the `crossbeam` feature, and
-// `use etw_helpers::consumer::{Crossbeam, NewEventWaiter}`).
 use etw_helpers::consumer::EtwEventWaiter;
 // The consumer APIs are trait methods, so import the traits: `EventConsumer` provides
 // `from_file()`, and `EventIterator` provides `next()`.

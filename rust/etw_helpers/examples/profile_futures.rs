@@ -1,7 +1,7 @@
 //! Profiling workload for the async waiter: writes a steady stream of events to real-time
-//! ETW sessions and consumes them with `EtwEventWaiter<Futures>` (lent events) and
-//! `EtwEventWaiterOwned<Futures>` (queued copies). See
-//! `profile_futures_stream` for `EtwEventAsyncStream<Futures>`.
+//! ETW sessions and consumes them with `EtwEventWaiter` (lent events) and
+//! `EtwEventWaiterOwned` (queued copies). See `profile_futures_stream` for
+//! `EtwEventAsyncStream`.
 //!
 //! ```powershell
 //! cargo run --release --example profile_futures --features hotpath
@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use etw_helpers::consumer::{EtwEventWaiter, Futures, NewEventWaiter};
+use etw_helpers::consumer::EtwEventWaiter;
 use etw_helpers::consumer::{EventConsumer, EventOrTimeout, EventRecord, EventWaiterAsync};
 use etw_helpers::controller::{ControlTraceHandle, FileMode, SessionBuilder};
 
@@ -168,16 +168,13 @@ fn main() -> Result<(), etw_helpers::Error> {
     let count = event_count();
     println!(
         "lent:  received {} of {count} events",
-        futures::executor::block_on(profile_waiter(
-            "FuturesWaiter",
-            EtwEventWaiter::<Futures>::new()
-        ))?
+        futures::executor::block_on(profile_waiter("FuturesWaiter", EtwEventWaiter::new()))?
     );
     println!(
         "owned: received {} of {count} events",
         futures::executor::block_on(profile_waiter(
             "FuturesWaiterOwned",
-            EtwEventWaiter::<Futures>::new_owned_events(EVENT_BUFFER_COUNT)
+            EtwEventWaiter::new_owned_events(EVENT_BUFFER_COUNT)
         ))?
     );
     Ok(())

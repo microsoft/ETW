@@ -7,9 +7,9 @@
 //! [`stream_tests!`]. Session, provider and `.etl` file names include the backend name, so the
 //! tests of different backends can run in parallel.
 
-// The stream and async tests are unused without a stream or async backend.
+// The stream and async tests are unused without the `futures` feature.
 #![cfg_attr(
-    not(any(feature = "futures", feature = "flume-async")),
+    not(feature = "futures"),
     allow(dead_code, unused_macros, unused_imports)
 )]
 
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use windows_sys::core::GUID;
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 use crate::consumer::IntoEventStream;
 use crate::consumer::{
     EventConsumer, EventIterator, EventIteratorAsync, EventOrTimeout, EventProcessor, EventRecord,
@@ -119,14 +119,13 @@ trait WaitExt: for<'a> EventWaiter<Event<'a> = EventRecord<'a>> {
 
 impl<W: for<'a> EventWaiter<Event<'a> = EventRecord<'a>>> WaitExt for W {}
 
-/// Generates the tests for the lent waiter of a backend (`EtwEventWaiter<$tag>`), plus any extra shared
-/// tests named after the backend (e.g. `iterate` for [`EventIterator`] waiters), and after
-/// `timed:` any extra tests of the waiter created with `new_with_timeout` (e.g. `timed_next`
-/// for [`EventIterator`] waiters).
+/// Generates the tests for the lent waiter (`EtwEventWaiter`), plus any extra shared
+/// tests (e.g. `iterate` for [`EventIterator`]), and after `timed:` any extra tests of the waiter
+/// created with `new_with_timeout`.
 macro_rules! lent_waiter_tests {
-    ($tag:ty, $backend:literal $(, $extra:ident)* $(; timed: $($timed_extra:ident),*)?) => {
+    ($backend:literal $(, $extra:ident)* $(; timed: $($timed_extra:ident),*)?) => {
         $crate::consumer::shared_tests::generate_tests!(
-            <$crate::consumer::EtwEventWaiter<$tag>>::default,
+            $crate::consumer::EtwEventWaiter::new,
             $backend,
             wait_for_single_event_timeout,
             consume_event,
@@ -135,7 +134,7 @@ macro_rules! lent_waiter_tests {
             $($extra,)*
         );
         $crate::consumer::shared_tests::generate_tests!(
-            <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_with_timeout,
+            $crate::consumer::EtwEventWaiter::new_with_timeout,
             $backend,
             timed_wait,
             $($($timed_extra,)*)?
@@ -144,20 +143,20 @@ macro_rules! lent_waiter_tests {
 }
 pub(crate) use lent_waiter_tests;
 
-/// Generates the tests for the owned waiter of a backend (`EtwEventWaiterOwned<$tag>`).
+/// Generates the tests for the owned waiter (`EtwEventWaiterOwned`).
 macro_rules! owned_waiter_tests {
-    ($tag:ty, $backend:literal) => {
+    ($backend:literal) => {
         #[test]
         fn owned_wait_for_single_event_timeout() -> Result<(), $crate::Error> {
-            // A different backend name keeps its session separate from the lent waiter's test.
+            // A different name keeps its session separate from the lent waiter's test.
             $crate::consumer::shared_tests::wait_for_single_event_timeout(
                 concat!($backend, "Owned"),
-                || <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events(16),
+                || $crate::consumer::EtwEventWaiter::new_owned_events(16),
             )
         }
 
         $crate::consumer::shared_tests::generate_tests!(
-            <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events,
+            $crate::consumer::EtwEventWaiter::new_owned_events,
             $backend,
             owned_events_are_queued,
             owned_events_cancel,
@@ -168,90 +167,111 @@ macro_rules! owned_waiter_tests {
             into_iter,
         );
 
-        // A different backend name keeps their sessions separate from the lent waiter's tests.
+        // A different name keeps their sessions separate from the lent waiter's tests.
         #[test]
         fn owned_timed_wait() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_wait(concat!($backend, "Owned"), |timeout| {
-                <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout)
+                $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
             })
         }
 
         #[test]
         fn owned_timed_next() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_next(concat!($backend, "Owned"), |timeout| {
-                <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout)
+                $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
             })
         }
 
         #[test]
         fn timed_into_iter() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_into_iter($backend, |timeout| {
-                <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout)
+                $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
             })
         }
     };
 }
 pub(crate) use owned_waiter_tests;
 
-/// Generates the [`EventWaiterAsync`] tests for the lent waiter of a backend.
+/// Generates the [`EventWaiterAsync`] tests for the lent waiter.
 macro_rules! async_lent_waiter_tests {
-    ($tag:ty, $backend:literal) => {
+    ($backend:literal) => {
         #[tokio::test]
         async fn wait_for_single_event_async_timeout() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::wait_for_single_event_async_timeout(
                 $backend,
-                <$crate::consumer::EtwEventWaiter<$tag>>::default,
+                $crate::consumer::EtwEventWaiter::new,
             )
             .await
         }
 
         #[tokio::test]
         async fn consume_event_async() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::consume_event_async($backend, <$crate::consumer::EtwEventWaiter<$tag>>::default).await
+            $crate::consumer::shared_tests::consume_event_async(
+                $backend,
+                $crate::consumer::EtwEventWaiter::new,
+            )
+            .await
         }
 
         #[tokio::test]
         async fn timed_wait_async() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::timed_wait_async($backend, <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_with_timeout)
-                .await
+            $crate::consumer::shared_tests::timed_wait_async(
+                $backend,
+                $crate::consumer::EtwEventWaiter::new_with_timeout,
+            )
+            .await
         }
     };
 }
 pub(crate) use async_lent_waiter_tests;
 
 /// Generates the [`EventWaiterAsync`], [`EventIteratorAsync`] and `into_stream` tests for the
-/// owned waiter of a backend.
+/// owned waiter.
 macro_rules! async_owned_waiter_tests {
-    ($tag:ty, $backend:literal) => {
+    ($backend:literal) => {
         #[tokio::test]
         async fn owned_events_async() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::owned_events_async($backend, <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events).await
+            $crate::consumer::shared_tests::owned_events_async(
+                $backend,
+                $crate::consumer::EtwEventWaiter::new_owned_events,
+            )
+            .await
         }
 
         #[tokio::test]
         async fn owned_events_cancel_when_idle_async() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::owned_events_cancel_when_idle_async(
                 $backend,
-                <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events,
+                $crate::consumer::EtwEventWaiter::new_owned_events,
             )
             .await
         }
 
         #[tokio::test]
         async fn iterate_owned_async() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::iterate_owned_async($backend, <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events).await
+            $crate::consumer::shared_tests::iterate_owned_async(
+                $backend,
+                $crate::consumer::EtwEventWaiter::new_owned_events,
+            )
+            .await
         }
 
         #[tokio::test]
         async fn into_stream() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::into_stream($backend, <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events).await
+            $crate::consumer::shared_tests::into_stream(
+                $backend,
+                $crate::consumer::EtwEventWaiter::new_owned_events,
+            )
+            .await
         }
 
         #[tokio::test]
         async fn owned_timed_wait_async() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_wait_async(
                 concat!($backend, "Owned"),
-                |timeout| <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout),
+                |timeout| {
+                    $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+                },
             )
             .await
         }
@@ -260,7 +280,9 @@ macro_rules! async_owned_waiter_tests {
         async fn timed_next_async() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_next_async(
                 concat!($backend, "Owned"),
-                |timeout| <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout),
+                |timeout| {
+                    $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+                },
             )
             .await
         }
@@ -268,7 +290,7 @@ macro_rules! async_owned_waiter_tests {
         #[tokio::test]
         async fn timed_into_stream() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::timed_into_stream($backend, |timeout| {
-                <$crate::consumer::EtwEventWaiter<$tag> as $crate::consumer::NewEventWaiter>::new_owned_events_with_timeout(16, timeout)
+                $crate::consumer::EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
             })
             .await
         }
@@ -276,34 +298,41 @@ macro_rules! async_owned_waiter_tests {
 }
 pub(crate) use async_owned_waiter_tests;
 
-/// Generates the tests for the lending async stream of a backend (`EtwEventAsyncStream<$tag>`).
+/// Generates the tests for the lending async stream (`EtwEventAsyncStream`).
 macro_rules! stream_tests {
-    ($tag:ty, $backend:literal) => {
+    ($backend:literal) => {
         // Compile-time check: `next()` futures are `Send`, so streams work on multi-threaded
         // executors.
         #[allow(dead_code)]
-        fn next_is_send(stream: &mut $crate::consumer::EtwEventAsyncStream<$tag>) -> impl Send + '_ {
+        fn next_is_send(stream: &mut $crate::consumer::EtwEventAsyncStream) -> impl Send + '_ {
             $crate::consumer::EventIteratorAsync::next(stream)
         }
 
         #[tokio::test]
         async fn stream_events() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::stream_events($backend, <$crate::consumer::EtwEventAsyncStream<$tag>>::default).await
+            $crate::consumer::shared_tests::stream_events(
+                $backend,
+                $crate::consumer::EtwEventAsyncStream::new,
+            )
+            .await
         }
 
         #[tokio::test]
         async fn stream_ends_when_trace_completes() -> Result<(), $crate::Error> {
             $crate::consumer::shared_tests::stream_ends_when_trace_completes(
                 $backend,
-                <$crate::consumer::EtwEventAsyncStream<$tag>>::default,
+                $crate::consumer::EtwEventAsyncStream::new,
             )
             .await
         }
 
         #[tokio::test]
-        async fn timed_next_async() -> Result<(), $crate::Error> {
-            $crate::consumer::shared_tests::timed_next_async($backend, <$crate::consumer::EtwEventAsyncStream<$tag> as $crate::consumer::NewEventAsyncStream>::new_with_timeout)
-                .await
+        async fn stream_timed_next_async() -> Result<(), $crate::Error> {
+            $crate::consumer::shared_tests::timed_next_async(
+                $backend,
+                $crate::consumer::EtwEventAsyncStream::new_with_timeout,
+            )
+            .await
         }
     };
 }
@@ -988,7 +1017,7 @@ pub(crate) async fn iterate_owned_async<W: AsyncIter>(
     Ok(())
 }
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 pub(crate) async fn into_stream<W: EventConsumer + IntoEventStream<Item = EventRecord<'static>>>(
     backend: &str,
     new: impl Fn(usize) -> W,
@@ -1294,7 +1323,7 @@ pub(crate) async fn timed_next_async<W: TimedAsyncIter>(
     Ok(())
 }
 
-#[cfg(any(feature = "futures", feature = "flume-async"))]
+#[cfg(feature = "futures")]
 pub(crate) async fn timed_into_stream<W>(
     backend: &str,
     new: impl Fn(Duration) -> W,

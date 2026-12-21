@@ -17,7 +17,6 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-// `Raw` is the default backend, so its constructors need no backend name.
 use etw_helpers::consumer::EtwEventWaiter;
 use etw_helpers::consumer::{
     EventConsumer, EventIterator, EventOrTimeout, EventRecord, EventWaiter,

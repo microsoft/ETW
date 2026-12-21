@@ -1,4 +1,4 @@
-// `no_std` (with `alloc`) unless the `std` feature is enabled, which every channel backend needs.
+// `no_std` (with `alloc`) unless the `std` feature is enabled.
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
 extern crate alloc;
@@ -6,7 +6,6 @@ extern crate alloc;
 pub mod consumer;
 pub mod controller;
 mod error;
-mod profiling;
 
 pub use error::{Error, hresult_from_win32};
 #[cfg(test)]

@@ -10,13 +10,10 @@
 //! with Windows Performance Recorder (`wpr`). If the file doesn't exist, opening it fails and the
 //! example exits with that error.
 
-// `EtwEventAsyncStream` uses the default async backend, `Futures` (with the `futures` feature).
-// For async owned events, the waiter names the `Futures` backend: the default backend, `Raw`, is
-// blocking only.
-use etw_helpers::consumer::{EtwEventAsyncStream, EtwEventWaiter, EventRecord, Futures};
+use etw_helpers::consumer::{EtwEventAsyncStream, EtwEventWaiter, EventRecord};
 // The consumer APIs are trait methods, so import the traits. The prelude has them all, including
 // `EventConsumer` (`from_file()`), `EventIteratorAsync` (the lending stream's `next()`),
-// `IntoEventStream` (`into_stream()`) and `NewEventWaiter` (constructors for a named backend).
+// and `IntoEventStream` (`into_stream()`).
 use etw_helpers::consumer::prelude::*;
 // `StreamExt` provides the standard stream combinators, such as `fold`.
 use futures::StreamExt;
@@ -64,7 +61,7 @@ async fn read_lending_stream() -> Result<(), etw_helpers::Error> {
 async fn read_owned_stream() -> Result<(), etw_helpers::Error> {
     // An owned-events waiter queues copies of up to 1024 events. ETW only waits for you when the
     // queue is full.
-    let consumer = EtwEventWaiter::<Futures>::new_owned_events(1024);
+    let consumer = EtwEventWaiter::new_owned_events(1024);
 
     // Open the log file and start reading it on a background thread, as above.
     let waiter = EventConsumer::from_file(FILE_NAME, consumer)?;

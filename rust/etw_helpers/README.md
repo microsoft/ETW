@@ -14,31 +14,16 @@ avoid making any copies of the event data unless explicitly requested.
 
 ## Features
 
-The event consumers (`EtwEventWaiter`, `EtwEventWaiterOwned` and `EtwEventAsyncStream`) take a backend type parameter
-that selects how events are handed over from the ETW thread: `EtwEventWaiter<Crossbeam>`, and so on. The backends'
-own types are implementation details. The default, `Raw`, needs no channel crate and is always available; the others
-are enabled by features, so you can match your existing dependencies or get async APIs.
+The event consumers (`EtwEventWaiter`, `EtwEventWaiterOwned` and `EtwEventAsyncStream`) synchronize between the ETW
+thread and the caller through Win32 SRW locks and condition variables (plus a `Waker` for async APIs), without needing
+any channel crate.
 
 | Feature | Enabled by default | Provides |
 |---|---|---|
-| `std` | yes | Everything that needs the standard library, which every feature below implies. Without it, the crate is `no_std` (it still needs `alloc`) and only the `Raw` backend is available. (The ProcessTrace thread still uses `std` internally for now.) |
-| `crossbeam` | yes | The `Crossbeam` backend: blocking consumers built on [crossbeam-channel](https://crates.io/crates/crossbeam-channel) |
-| `flume` | no | The `Flume` backend: the same API built on [flume](https://crates.io/crates/flume) |
-| `flume-async` | no | `flume`, plus flume's async channels: `EventWaiterAsync` for the `Flume` waiters (and `EventIteratorAsync` and `into_stream()` for the owned one), and `EtwEventAsyncStream<Flume>` |
-| `futures` | yes | The `Futures` backend: async consumers that work with any executor (with blocking versions too), and the default `EtwEventAsyncStream` |
+| `std` | yes | Everything that needs the standard library, which every feature below implies. Without it, the crate is `no_std` (it still needs `alloc`) and only the blocking consumers are available. (The ProcessTrace thread still uses `std` internally for now.) |
+| `futures` | yes | Async APIs that work with any executor: `EventWaiterAsync` on `EtwEventWaiter` and `EtwEventWaiterOwned`, `EventIteratorAsync` and `IntoEventStream` on `EtwEventWaiterOwned`, and `EtwEventAsyncStream` |
 | `hotpath` | no | Profiling instrumentation via [hotpath-rs](https://hotpath.rs); without this feature, hotpath isn't a dependency at all |
 | `hotpath-alloc` | no | `hotpath`, plus per-function allocation tracking |
-
-To use flume, enable its feature. Disable the default features as well if you don't also want crossbeam and futures:
-
-```toml
-[dependencies]
-etw_helpers = { git = "https://github.com/microsoft/etw", default-features = false, features = ["flume"] }
-```
-
-`EtwEventWaiter::new()` uses the default backend. To choose one, name it, as in `EtwEventWaiter::<Crossbeam>::new()`;
-that constructor comes from the `NewEventWaiter` trait, so import it (or `etw_helpers::consumer::prelude::*`, which has
-every consumer trait). Switching backends then only changes the type parameter.
 
 Everything else is available regardless of features. Session control is in `etw_helpers::controller`, and reading events
 (including the traits below) in `etw_helpers::consumer`:
@@ -52,27 +37,22 @@ Everything else is available regardless of features. Session control is in `etw_
 - **Event records**: `EventRecord` exposes the header, payload and extended data items without copying. Call
   `into_owned()` to keep an event, or `serialize()` / `EventRecord::from_serialized()` to convert it to and from bytes in
   the `TDH_SERIALIZED_EVENT_RECORD` format used by `TdhEx1SerializeEventRecord`.
-- **A dependency-free backend**: `Raw`, the default, has the same API as `Crossbeam` and `Flume`, but synchronizes
-  through Win32 SRW locks and condition variables instead of a channel crate. It uses only `core`, `alloc` and Win32
-  APIs, with a view to supporting `no_std` environments, and is the fastest backend for lent events.
 
 Win32 types such as `EVENT_RECORD` and `GUID` come from [windows-sys](https://crates.io/crates/windows-sys). Errors are
 `etw_helpers::Error`, which wraps an `HRESULT` (`code()`); Win32 error codes are converted with `HRESULT_FROM_WIN32`
 (`etw_helpers::hresult_from_win32`). windows-sys GUIDs don't implement `PartialEq`, so compare their fields (`data1`
 to `data4`) to check an event's `ProviderId`.
 
-The consumers' APIs are trait methods, so import the traits (`use etw_helpers::consumer::prelude::*;` imports them all).
-Which ones a consumer implements depends on its backend:
+The consumers' APIs are trait methods, so import the traits (`use etw_helpers::consumer::prelude::*;` imports them all):
 
 | Trait | Methods | Implemented by |
 |---|---|---|
 | `EventConsumer` | `from_file()` / `from_session()`, which start a trace and return an `EventTrace` | every consumer |
-| `NewEventWaiter` / `NewEventAsyncStream` | `new()`, `new_owned_events()` and their `_with_timeout` versions, for a named backend | `EtwEventWaiter<B>` / `EtwEventAsyncStream<B>` |
-| `EventIterator` | lending `next()` | the `Raw`, `Crossbeam` and `Flume` waiters; every owned waiter (blocking for `Futures`) |
-| `EventIteratorAsync` | lending `async` `next()` | `EtwEventAsyncStream`; the `Futures` owned waiter, and the `Flume` one with `flume-async` |
-| `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | every waiter (blocking for `Futures`) |
-| `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | the `Futures` waiters, and the `Flume` ones with `flume-async` |
-| `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | the `Futures` owned waiter, and the `Flume` one with `flume-async` |
+| `EventIterator` | lending `next()` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
+| `EventIteratorAsync` | lending `async` `next()` | `EtwEventAsyncStream`, `EtwEventWaiterOwned` (with `futures`) |
+| `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
+| `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
+| `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | `EtwEventWaiterOwned` (with `futures`) |
 
 An `EventTrace<C>` owns the background thread and implements each of these traits (and `IntoIterator`) that its
 consumer `C` does. Dropping it stops the trace, and `stop()` stops it without dropping the consumer (a real-time trace still delivers its
@@ -163,10 +143,9 @@ loop {
 If handling events can be slow, let ProcessTrace run ahead by queueing copies of the events:
 
 ```rust
-use etw_helpers::consumer::Crossbeam;
+use etw_helpers::consumer::{EtwEventWaiter, EventConsumer};
 
-// Any backend works; this one names Crossbeam.
-let waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::<Crossbeam>::new_owned_events(1024))?;
+let waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new_owned_events(1024))?;
 
 // A standard iterator, which ends once ProcessTrace has completed.
 for evt in waiter {
@@ -177,8 +156,8 @@ for evt in waiter {
 ### Async
 
 With the `futures` feature, `EtwEventAsyncStream` offers the same lending `next()` as an `async fn`
-(`EventIteratorAsync`), and `EtwEventWaiter<Futures>` offers the closure API (`EventWaiterAsync`, plus blocking versions
-through `EventWaiter`). `EtwEventWaiter::<Futures>::new_owned_events(n)` queues copies, and `into_stream()`
+(`EventIteratorAsync`), and `EtwEventWaiter` offers the closure API (`EventWaiterAsync`, plus blocking versions
+through `EventWaiter`). `EtwEventWaiter::new_owned_events(n)` queues copies, and `into_stream()`
 (`IntoEventStream`) turns it into a `futures::Stream`.
 Timeouts use [futures-timer](https://crates.io/crates/futures-timer), so they don't
 depend on a particular executor.
@@ -195,9 +174,6 @@ while let Some(evt) = stream.next().await {
 
 stream.stop_and_wait()?;
 ```
-
-With the `flume-async` feature, `EtwEventAsyncStream::<Flume>::new()` works the same way (it's the default stream when
-`futures` is disabled), and the `Flume` waiters gain the same async APIs as the `Futures` ones.
 
 ### Consuming a real-time session
 
@@ -224,11 +200,9 @@ let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new()
 ### Profiling
 
 The `profile_*` examples run a steady stream of events through each consumer and print a
-[hotpath](https://hotpath.rs) report with function timings, channel throughput and latency, and per-thread CPU usage:
+[hotpath](https://hotpath.rs) report with function timings and per-thread CPU usage:
 
 ```powershell
-cargo run --release --example profile_crossbeam --features hotpath
-cargo run --release --example profile_flume --features flume,hotpath
 cargo run --release --example profile_raw --features hotpath
 cargo run --release --example profile_futures --features hotpath
 cargo run --release --example profile_futures_stream --features hotpath

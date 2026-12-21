@@ -1,6 +1,6 @@
 //! Profiling workload for the async stream: writes a steady stream of events to a real-time
-//! ETW session and consumes them with `EtwEventAsyncStream<Futures>`. See `profile_futures` for
-//! `EtwEventWaiter<Futures>`.
+//! ETW session and consumes them with `EtwEventAsyncStream`. See `profile_futures` for
+//! `EtwEventWaiter`.
 //!
 //! ```powershell
 //! cargo run --release --example profile_futures_stream --features hotpath
@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use etw_helpers::consumer::{EtwEventAsyncStream, Futures};
+use etw_helpers::consumer::EtwEventAsyncStream;
 use etw_helpers::consumer::{EventConsumer, EventIteratorAsync};
 use etw_helpers::controller::{ControlTraceHandle, FileMode, SessionBuilder};
 
@@ -121,8 +121,7 @@ async fn profile_stream() -> Result<usize, etw_helpers::Error> {
     let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
 
     let session_name = format!("EtwConsumer-Rust-Profile-{name}");
-    let mut stream =
-        EventConsumer::from_session(&session_name, EtwEventAsyncStream::<Futures>::new())?;
+    let mut stream = EventConsumer::from_session(&session_name, EtwEventAsyncStream::new())?;
 
     let (done_tx, done_rx) = mpsc::channel();
     let writer = spawn_writer(provider, session, count, done_rx);
