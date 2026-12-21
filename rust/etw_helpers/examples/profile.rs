@@ -1,10 +1,9 @@
-//! Profiling workload for the async waiter: writes a steady stream of events to real-time
-//! ETW sessions and consumes them with `EtwEventWaiter` (lent events) and
-//! `EtwEventWaiterOwned` (queued copies). See `profile_futures_stream` for
-//! `EtwEventAsyncStream`.
+//! Profiling workload for the event consumers: writes a steady stream of events to real-time ETW
+//! sessions and consumes them with `EtwEventWaiter` (lent events) and `EtwEventWaiterOwned`
+//! (queued copies), running both blocking phases and (with the `futures` feature) async phases.
 //!
 //! ```powershell
-//! cargo run --release --example profile_futures --features hotpath
+//! cargo run --release --example profile --features hotpath
 //! ```
 //!
 //! Each phase runs for `PROFILE_SECONDS` (default 10) at `PROFILE_EVENTS_PER_SECOND`
@@ -19,10 +18,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use etw_helpers::consumer::EtwEventWaiter;
-use etw_helpers::consumer::{EventConsumer, EventOrTimeout, EventRecord, EventWaiterAsync};
+use etw_helpers::consumer::{
+    EventConsumer, EventIterator, EventOrTimeout, EventRecord, EventWaiter,
+};
+#[cfg(feature = "futures")]
+use etw_helpers::consumer::{EventIteratorAsync, EventWaiterAsync};
 use etw_helpers::controller::{ControlTraceHandle, FileMode, SessionBuilder};
 
-// For `EtwEventAsyncWaiterOwned`.
 const EVENT_BUFFER_COUNT: usize = 64;
 // Real-time delivery of the first events can take a couple of seconds (buffer flush timer).
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,20 +119,93 @@ fn spawn_writer(
     })
 }
 
-async fn profile_waiter<W: EventConsumer + EventWaiterAsync>(
-    name: &str,
-    waiter: W,
-) -> Result<usize, etw_helpers::Error> {
+fn run_sync<W>(name: &str, waiter: W) -> Result<usize, etw_helpers::Error>
+where
+    W: EventConsumer + EventWaiter + 'static + for<'a> EventIterator<Item<'a> = EventRecord<'a>>,
+{
     let count = event_count();
     let (session, provider, file_path) = start_session(name)?;
     let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
 
     let session_name = format!("EtwConsumer-Rust-Profile-{name}");
     let mut waiter = EventConsumer::from_session(&session_name, waiter)?;
+
     let (done_tx, done_rx) = mpsc::channel();
     let writer = spawn_writer(provider, session, count, done_rx);
 
     let mut received = 0;
+
+    // Half the events through the lending iterator...
+    while received < count / 2 {
+        let Some(evt) = waiter.next() else { break };
+        if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {
+            received += 1;
+            std::hint::black_box(evt.into_owned());
+        }
+    }
+
+    // ...and half through the closure API.
+    while received < count {
+        let mut ours = false;
+        let mut timed_out = false;
+        let result = waiter.wait_for_single_event_timeout(TIMEOUT, |evt| {
+            match evt {
+                EventOrTimeout::Event(evt) => {
+                    ours = same_guid(&evt.get_event_header().ProviderId, &provider_guid);
+                    if ours {
+                        std::hint::black_box(EventRecord::from_serialized(evt.serialize()).ok());
+                    }
+                }
+                EventOrTimeout::Timeout => timed_out = true,
+            }
+            true
+        });
+        if result.is_err() || timed_out {
+            break;
+        }
+        received += ours as usize;
+    }
+
+    let _ = done_tx.send(());
+    let _ = waiter.stop_and_wait();
+    writer.join().expect("writer thread panicked");
+    let _ = std::fs::remove_file(file_path);
+
+    Ok(received)
+}
+
+#[cfg(feature = "futures")]
+async fn run_async<W>(name: &str, waiter: W) -> Result<usize, etw_helpers::Error>
+where
+    W: EventConsumer
+        + EventWaiterAsync
+        + 'static
+        + for<'a> EventIteratorAsync<Item<'a> = EventRecord<'a>>,
+{
+    let count = event_count();
+    let (session, provider, file_path) = start_session(name)?;
+    let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
+
+    let session_name = format!("EtwConsumer-Rust-Profile-{name}");
+    let mut waiter = EventConsumer::from_session(&session_name, waiter)?;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = spawn_writer(provider, session, count, done_rx);
+
+    let mut received = 0;
+
+    // Half through lending `next_async()`...
+    while received < count / 2 {
+        let Some(evt) = waiter.next_async().await else {
+            break;
+        };
+        if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {
+            received += 1;
+            std::hint::black_box(evt.into_owned());
+        }
+    }
+
+    // ...and half through the async closure API.
     while received < count {
         let mut timed_out = false;
         let result = waiter
@@ -150,12 +225,11 @@ async fn profile_waiter<W: EventConsumer + EventWaiterAsync>(
             })
             .await;
         if result.is_err() || timed_out {
-            break; // ProcessTrace ended early because events were dropped
+            break;
         }
     }
 
     let _ = done_tx.send(());
-    // Releases the waiter (or unblocks a full queue) and stops the trace.
     let _ = waiter.stop_and_wait();
     writer.join().expect("writer thread panicked");
     let _ = std::fs::remove_file(file_path);
@@ -167,15 +241,29 @@ async fn profile_waiter<W: EventConsumer + EventWaiterAsync>(
 fn main() -> Result<(), etw_helpers::Error> {
     let count = event_count();
     println!(
-        "lent:  received {} of {count} events",
-        futures::executor::block_on(profile_waiter("FuturesWaiter", EtwEventWaiter::new()))?
+        "sync  lent:  received {} of {count} events",
+        run_sync("SyncLent", EtwEventWaiter::new())?
     );
     println!(
-        "owned: received {} of {count} events",
-        futures::executor::block_on(profile_waiter(
-            "FuturesWaiterOwned",
+        "sync  owned: received {} of {count} events",
+        run_sync(
+            "SyncOwned",
             EtwEventWaiter::new_owned_events(EVENT_BUFFER_COUNT)
-        ))?
+        )?
     );
+    #[cfg(feature = "futures")]
+    {
+        println!(
+            "async lent:  received {} of {count} events",
+            futures::executor::block_on(run_async("AsyncLent", EtwEventWaiter::new()))?
+        );
+        println!(
+            "async owned: received {} of {count} events",
+            futures::executor::block_on(run_async(
+                "AsyncOwned",
+                EtwEventWaiter::new_owned_events(EVENT_BUFFER_COUNT)
+            ))?
+        );
+    }
     Ok(())
 }

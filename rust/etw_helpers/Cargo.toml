@@ -30,15 +30,7 @@ tracelogging_dynamic = ">= 1.2.4"
 futures = {version="0.3"}
 
 [[example]]
-name = "profile_raw"
-
-[[example]]
-name = "profile_futures"
-required-features = ["futures"]
-
-[[example]]
-name = "profile_futures_stream"
-required-features = ["futures"]
+name = "profile"
 
 [[example]]
 name = "basic_sync"

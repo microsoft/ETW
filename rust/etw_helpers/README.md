@@ -14,14 +14,14 @@ avoid making any copies of the event data unless explicitly requested.
 
 ## Features
 
-The event consumers (`EtwEventWaiter`, `EtwEventWaiterOwned` and `EtwEventAsyncStream`) synchronize between the ETW
+The event consumers (`EtwEventWaiter` and `EtwEventWaiterOwned`) synchronize between the ETW
 thread and the caller through Win32 SRW locks and condition variables (plus a `Waker` for async APIs), without needing
 any channel crate.
 
 | Feature | Enabled by default | Provides |
 |---|---|---|
 | `std` | yes | Everything that needs the standard library, which every feature below implies. Without it, the crate is `no_std` (it still needs `alloc`) and only the blocking consumers are available. (The ProcessTrace thread still uses `std` internally for now.) |
-| `futures` | yes | Async APIs that work with any executor: `EventWaiterAsync` on `EtwEventWaiter` and `EtwEventWaiterOwned`, `EventIteratorAsync` and `IntoEventStream` on `EtwEventWaiterOwned`, and `EtwEventAsyncStream` |
+| `futures` | yes | Async APIs that work with any executor: `EventIteratorAsync` and `EventWaiterAsync` on both `EtwEventWaiter` and `EtwEventWaiterOwned`, plus `IntoEventStream` on `EtwEventWaiterOwned` |
 | `hotpath` | no | Profiling instrumentation via [hotpath-rs](https://hotpath.rs); without this feature, hotpath isn't a dependency at all |
 | `hotpath-alloc` | no | `hotpath`, plus per-function allocation tracking |
 
@@ -49,7 +49,7 @@ The consumers' APIs are trait methods, so import the traits (`use etw_helpers::c
 |---|---|---|
 | `EventConsumer` | `from_file()` / `from_session()`, which start a trace and return an `EventTrace` | every consumer |
 | `EventIterator` | lending `next()` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
-| `EventIteratorAsync` | lending `async` `next_async()` | `EtwEventAsyncStream`, `EtwEventWaiterOwned` (with `futures`) |
+| `EventIteratorAsync` | lending `async` `next_async()` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
 | `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
 | `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
 | `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | `EtwEventWaiterOwned` (with `futures`) |
@@ -155,24 +155,24 @@ for evt in waiter {
 
 ### Async
 
-With the `futures` feature, `EtwEventAsyncStream` offers a lending `next_async()` as an `async fn`
-(`EventIteratorAsync`), and `EtwEventWaiter` offers the closure API (`EventWaiterAsync`, plus blocking versions
-through `EventWaiter`). `EtwEventWaiter::new_owned_events(n)` queues copies, and `into_stream()`
+With the `futures` feature, `EtwEventWaiter` offers a lending `next_async()` as an `async fn`
+(`EventIteratorAsync`) and the async closure API (`EventWaiterAsync`, alongside its blocking APIs).
+`EtwEventWaiter::new_owned_events(n)` queues copies, and `into_stream()`
 (`IntoEventStream`) turns it into a `futures::Stream`.
 Timeouts use [futures-timer](https://crates.io/crates/futures-timer), so they don't
 depend on a particular executor.
 
 ```rust
 use etw_helpers::consumer::prelude::*;
-use etw_helpers::consumer::EtwEventAsyncStream;
+use etw_helpers::consumer::EtwEventWaiter;
 
-let mut stream = EventConsumer::from_file("trace.etl", EtwEventAsyncStream::new())?;
+let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new())?;
 
-while let Some(evt) = stream.next_async().await {
+while let Some(evt) = waiter.next_async().await {
     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 }
 
-stream.stop_and_wait()?;
+waiter.stop_and_wait()?;
 ```
 
 ### Consuming a real-time session
@@ -199,13 +199,11 @@ let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new()
 
 ### Profiling
 
-The `profile_*` examples run a steady stream of events through each consumer and print a
+The `profile` example runs a steady stream of events through the blocking and async consumers and prints a
 [hotpath](https://hotpath.rs) report with function timings and per-thread CPU usage:
 
 ```powershell
-cargo run --release --example profile_raw --features hotpath
-cargo run --release --example profile_futures --features hotpath
-cargo run --release --example profile_futures_stream --features hotpath
+cargo run --release --example profile --features hotpath
 ```
 
 Each run lasts `PROFILE_SECONDS` (default 10) per phase at `PROFILE_EVENTS_PER_SECOND` (default 50000). Use

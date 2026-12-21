@@ -40,10 +40,13 @@ impl<C> EventTrace<C> {
     where
         C: Connect,
     {
-        self.thread.stop();
+        if self.thread.result().is_some() {
+            return;
+        }
         if self.thread.is_file() {
             self.consumer.cancel(SealedToken::new());
         }
+        self.thread.stop();
     }
 
     // Waits up to `timeout` for ProcessTrace to return, and returns its result.

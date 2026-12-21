@@ -5,8 +5,8 @@
 //! returned [`EventTrace`] with the consumer traits ([`EventIterator`], [`EventWaiter`], and their
 //! async versions). Import them all with the [`prelude`].
 //!
-//! The consumers are [`EtwEventWaiter`] (lends each event), [`EtwEventWaiterOwned`] (queues copies
-//! of events) and `EtwEventAsyncStream` (a lending async stream, with the `futures` feature).
+//! The consumers are [`EtwEventWaiter`] (lends each event) and [`EtwEventWaiterOwned`] (queues
+//! copies of events). Both support blocking APIs and, with the `futures` feature, async APIs.
 //!
 //! To handle raw events on the ProcessTrace thread yourself, implement [`EventProcessor`] and pass
 //! it to [`ProcessTraceHandle`].
@@ -16,9 +16,9 @@ mod event_trace;
 mod event_waiter;
 mod lock;
 mod processtrace;
-mod raw;
 #[cfg(test)]
-mod shared_tests;
+mod tests;
+mod waiter;
 
 /// The consumer traits, whose methods the consumers' APIs are:
 /// `use etw_helpers::consumer::prelude::*;`.
@@ -34,6 +34,4 @@ pub use event_record::*;
 pub use event_trace::{EventTrace, EventTraceIntoIter};
 pub use event_waiter::*;
 pub use processtrace::*;
-#[cfg(feature = "futures")]
-pub use raw::EtwEventAsyncStream;
-pub use raw::{EtwEventWaiter, EtwEventWaiterOwned};
+pub use waiter::{EtwEventWaiter, EtwEventWaiterOwned};

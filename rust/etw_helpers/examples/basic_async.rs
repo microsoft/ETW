@@ -10,9 +10,9 @@
 //! with Windows Performance Recorder (`wpr`). If the file doesn't exist, opening it fails and the
 //! example exits with that error.
 
-use etw_helpers::consumer::{EtwEventAsyncStream, EtwEventWaiter, EventRecord};
+use etw_helpers::consumer::{EtwEventWaiter, EventRecord};
 // The consumer APIs are trait methods, so import the traits. The prelude has them all, including
-// `EventConsumer` (`from_file()`), `EventIteratorAsync` (the lending stream's `next_async()`),
+// `EventConsumer` (`from_file()`), `EventIteratorAsync` (`next_async()`),
 // and `IntoEventStream` (`into_stream()`).
 use etw_helpers::consumer::prelude::*;
 // `StreamExt` provides the standard stream combinators, such as `fold`.
@@ -33,9 +33,9 @@ fn main() -> Result<(), etw_helpers::Error> {
 /// each one asynchronously. ETW waits while you handle each event.
 async fn read_lending_stream() -> Result<(), etw_helpers::Error> {
     // Open the log file and start reading it on a background thread. The events go to an
-    // `EtwEventAsyncStream`, which lends each event to its caller. The returned trace owns the
-    // background thread, and has the same methods as the `EtwEventAsyncStream`.
-    let mut stream = EventConsumer::from_file(FILE_NAME, EtwEventAsyncStream::new())?;
+    // `EtwEventWaiter`, which lends each event to its caller. The returned trace owns the
+    // background thread, and has the same methods as the `EtwEventWaiter`.
+    let mut stream = EventConsumer::from_file(FILE_NAME, EtwEventWaiter::new())?;
 
     let mut count = 0;
     // `next_async().await` waits for the next event, and returns `None` once the whole file has

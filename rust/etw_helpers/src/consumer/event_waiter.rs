@@ -81,49 +81,6 @@ pub(crate) mod sealed {
             timeout: Option<Duration>,
         ) -> impl Future<Output = Option<EventOrTimeout<'_>>>;
     }
-
-    /// [`Next`] for owned events: returns `None` once ProcessTrace has completed and every queued
-    /// event has been returned (or the trace was cancelled). Implementing it implements [`Next`],
-    /// and lets the consumer implement [`IntoIterator`] with
-    /// [`OwnedIter`](crate::consumer::OwnedIter).
-    pub trait NextOwned {
-        fn next_owned(&mut self, timeout: Option<Duration>) -> Option<EventOrTimeout<'static>>;
-    }
-
-    /// Async version of [`NextOwned`]. Implementing it implements [`NextAsync`].
-    pub trait NextOwnedAsync {
-        fn next_owned_async(
-            &mut self,
-            timeout: Option<Duration>,
-        ) -> impl Future<Output = Option<EventOrTimeout<'static>>>;
-    }
-
-    /// Low-level polling for owned events, used to implement
-    /// [`IntoEventStream`](crate::consumer::IntoEventStream) without `futures-util`.
-    #[cfg(feature = "futures")]
-    pub trait PollNextOwned: Unpin {
-        fn poll_next_owned(
-            &mut self,
-            cx: &mut core::task::Context<'_>,
-            _: SealedToken,
-        ) -> core::task::Poll<Option<crate::consumer::event_record::EventRecord<'static>>>;
-    }
-
-    impl<T: NextOwned> Next for T {
-        fn next_timeout(&mut self, timeout: Option<Duration>) -> Option<EventOrTimeout<'_>> {
-            self.next_owned(timeout)
-        }
-    }
-
-    impl<T: NextOwnedAsync> NextAsync for T {
-        // Awaiting lets the `'static` event shorten to the borrow of `self`.
-        async fn next_timeout_async(
-            &mut self,
-            timeout: Option<Duration>,
-        ) -> Option<EventOrTimeout<'_>> {
-            self.next_owned_async(timeout).await
-        }
-    }
 }
 
 /// An event consumer: one of this crate's waiters or streams, which receive events from a trace.
@@ -224,7 +181,7 @@ where
 }
 
 // The event from an untimed `sealed::Next`, which only times out with a timeout.
-fn untimed_event(evt: EventOrTimeout<'_>) -> EventRecord<'_> {
+pub(crate) fn untimed_event(evt: EventOrTimeout<'_>) -> EventRecord<'_> {
     match evt {
         EventOrTimeout::Event(evt) => evt,
         EventOrTimeout::Timeout => unreachable!("waited without a timeout"),
@@ -350,6 +307,16 @@ pub trait EventIterator {
 /// A lending async stream of events: the async version of [`EventIterator`].
 ///
 /// This is deliberately not a `futures::Stream`, whose items can't borrow from the stream.
+/// Holding an event across the next call to `next_async()` is a compile error:
+///
+/// ```compile_fail
+/// # use etw_helpers::consumer::EventIteratorAsync;
+/// # async fn f<I: EventIteratorAsync>(stream: &mut I) {
+/// let first = stream.next_async().await;
+/// let second = stream.next_async().await; // error[E0499]: cannot borrow `*stream` as mutable more than once
+/// drop(first);
+/// # }
+/// ```
 pub trait EventIteratorAsync {
     /// What [`next_async`](Self::next_async) returns: [`EventRecord`], or [`EventOrTimeout`] for
     /// consumers created with `new_with_timeout`.
@@ -379,44 +346,12 @@ pub trait IntoEventStream {
     fn into_stream(self) -> impl futures_core::Stream<Item = Self::Item>;
 }
 
-#[cfg(feature = "futures")]
-struct OwnedStream<T>(T);
-
-#[cfg(feature = "futures")]
-impl<T: sealed::PollNextOwned> futures_core::Stream for OwnedStream<T> {
-    type Item = EventRecord<'static>;
-
-    fn poll_next(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Option<Self::Item>> {
-        self.0.poll_next_owned(cx, sealed::SealedToken::new())
-    }
-}
-
-#[cfg(feature = "futures")]
-impl<T: sealed::PollNextOwned> IntoEventStream for T {
-    type Item = EventRecord<'static>;
-
-    fn into_stream(self) -> impl futures_core::Stream<Item = EventRecord<'static>> {
-        OwnedStream(self)
-    }
-}
-
 /// An [`Iterator`] over the events of a consumer of owned events, returned by its
 /// [`into_iter`](IntoIterator::into_iter). Blocks until each event arrives (for consumers
 /// created with `new_with_timeout`, at most for their timeout, then yields
 /// [`EventOrTimeout::Timeout`]), and ends once ProcessTrace has completed and every queued
 /// event has been returned.
 pub struct OwnedIter<C>(pub(crate) C);
-
-impl<C: sealed::NextOwned> Iterator for OwnedIter<C> {
-    type Item = EventRecord<'static>;
-
-    fn next(&mut self) -> Option<EventRecord<'static>> {
-        self.0.next_owned(None).map(untimed_event)
-    }
-}
 
 impl<T: sealed::Wait> EventWaiter for T {
     type Event<'a> = EventRecord<'a>;
@@ -524,8 +459,8 @@ impl<T: sealed::NextAsync> EventIteratorAsync for T {
 /// # }
 /// ```
 pub struct WithTimeout<C> {
-    consumer: C,
-    timeout: Duration,
+    pub(crate) consumer: C,
+    pub(crate) timeout: Duration,
 }
 
 impl<C> WithTimeout<C> {
@@ -618,92 +553,5 @@ impl<C: sealed::NextAsync> EventIteratorAsync for WithTimeout<C> {
 
     fn next_async(&mut self) -> impl Future<Output = Option<EventOrTimeout<'_>>> {
         self.consumer.next_timeout_async(Some(self.timeout))
-    }
-}
-
-impl<C: sealed::NextOwned> IntoIterator for WithTimeout<C> {
-    type Item = EventOrTimeout<'static>;
-    type IntoIter = OwnedIter<Self>;
-
-    fn into_iter(self) -> OwnedIter<Self> {
-        OwnedIter(self)
-    }
-}
-
-impl<C: sealed::NextOwned> Iterator for OwnedIter<WithTimeout<C>> {
-    type Item = EventOrTimeout<'static>;
-
-    fn next(&mut self) -> Option<EventOrTimeout<'static>> {
-        self.0.consumer.next_owned(Some(self.0.timeout))
-    }
-}
-
-#[cfg(feature = "futures")]
-struct TimedOwnedStream<T> {
-    consumer: T,
-    timeout: Duration,
-    delay: Option<futures_timer::Delay>,
-}
-
-#[cfg(feature = "futures")]
-impl<T: sealed::PollNextOwned> futures_core::Stream for TimedOwnedStream<T> {
-    type Item = EventOrTimeout<'static>;
-
-    fn poll_next(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Option<Self::Item>> {
-        use core::future::Future;
-        use core::task::Poll;
-
-        let this = self.get_mut();
-        match this
-            .consumer
-            .poll_next_owned(cx, sealed::SealedToken::new())
-        {
-            Poll::Ready(Some(evt)) => {
-                this.delay = None;
-                return Poll::Ready(Some(EventOrTimeout::Event(evt)));
-            }
-            Poll::Ready(None) => {
-                this.delay = None;
-                return Poll::Ready(None);
-            }
-            Poll::Pending => {}
-        }
-
-        if this.timeout.is_zero() {
-            this.delay = None;
-            return Poll::Ready(Some(EventOrTimeout::Timeout));
-        }
-        if std::time::Instant::now()
-            .checked_add(this.timeout)
-            .is_none()
-        {
-            return Poll::Pending;
-        }
-        let delay = this
-            .delay
-            .get_or_insert_with(|| futures_timer::Delay::new(this.timeout));
-        match core::pin::Pin::new(delay).poll(cx) {
-            Poll::Ready(()) => {
-                this.delay = None;
-                Poll::Ready(Some(EventOrTimeout::Timeout))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-#[cfg(feature = "futures")]
-impl<C: sealed::PollNextOwned> IntoEventStream for WithTimeout<C> {
-    type Item = EventOrTimeout<'static>;
-
-    fn into_stream(self) -> impl futures_core::Stream<Item = EventOrTimeout<'static>> {
-        TimedOwnedStream {
-            consumer: self.consumer,
-            timeout: self.timeout,
-            delay: None,
-        }
     }
 }
