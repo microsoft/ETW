@@ -65,7 +65,7 @@ Each waiter comes in two kinds:
   move on to the next event, and the borrow checker rejects holding an event across calls to `next()`.
 - `EtwEventWaiter::new_owned_events(event_buffer_count)` returns an `EtwEventWaiterOwned`, which copies each event into a queue of up to
   `event_buffer_count` events, so ProcessTrace only waits when the queue is full. Its events are always
-  `EventRecord::Owned`, so it also converts into a standard `Iterator` (`into_iter()`, or a `for` loop) and, for the
+  owned (`evt.is_owned()`), so it also converts into a standard `Iterator` (`into_iter()`, or a `for` loop) and, for the
   async ones, a `futures::Stream` (`into_stream()`).
 
 Every consumer can also be created with a timeout (`new_with_timeout(timeout)` and

@@ -664,7 +664,7 @@ pub(crate) fn owned_events_are_queued<W: Waiter>(
     let mut keywords = Vec::new();
     let err = loop {
         let received = waiter.wait(Some(WAIT), |evt| {
-            assert!(matches!(evt, EventRecord::Owned(_)));
+            assert!(evt.is_owned());
             let header = evt.get_event_header();
             if guid_eq(&header.ProviderId, &provider_guid) {
                 keywords.push(header.EventDescriptor.Keyword);
@@ -699,7 +699,7 @@ pub(crate) fn owned_events_cancel<W: Waiter>(
     let ours = AtomicBool::new(false);
     while !ours.load(Ordering::Relaxed) {
         waiter.wait(Some(WAIT), |evt| {
-            assert!(matches!(evt, EventRecord::Owned(_)));
+            assert!(evt.is_owned());
             let is_ours = guid_eq(&evt.get_event_header().ProviderId, &provider_guid);
             ours.store(is_ours, Ordering::Relaxed);
             !is_ours // Cancel on our first event
@@ -723,7 +723,7 @@ pub(crate) fn owned_events_cancel_when_idle<W: Waiter>(
         let (session, mut waiter) =
             idle_owned_trace("OwnedCancelIdle", &format!("{backend}{variant}"), &new)?;
         waiter.wait(timeout, |evt| {
-            assert!(matches!(evt, EventRecord::Owned(_)));
+            assert!(evt.is_owned());
             assert!(guid_eq(
                 &evt.get_event_header().ProviderId,
                 &session.provider_guid
@@ -793,7 +793,7 @@ pub(crate) fn iterate_owned<W: Iter>(
     // `next()` returns every event, then `None` once ProcessTrace has completed.
     let mut keywords = Vec::new();
     while let Some(evt) = waiter.next() {
-        assert!(matches!(evt, EventRecord::Owned(_)));
+        assert!(evt.is_owned());
         let header = evt.get_event_header();
         if guid_eq(&header.ProviderId, &provider_guid) {
             keywords.push(header.EventDescriptor.Keyword);
@@ -942,7 +942,7 @@ pub(crate) async fn owned_events_async<W: AsyncWaiter>(
             .wait_for_single_event_async_timeout(
                 WAIT,
                 no_timeout(|evt| {
-                    assert!(matches!(evt, EventRecord::Owned(_)));
+                    assert!(evt.is_owned());
                     let header = evt.get_event_header();
                     if guid_eq(&header.ProviderId, &provider_guid) {
                         keywords.push(header.EventDescriptor.Keyword);
@@ -972,7 +972,7 @@ pub(crate) async fn owned_events_cancel_when_idle_async<W: AsyncWaiter>(
         let (session, mut waiter) =
             idle_owned_trace("OwnedCancelIdleAsync", &format!("{backend}{variant}"), &new)?;
         let cancel = |evt: EventRecord<'_>| {
-            assert!(matches!(evt, EventRecord::Owned(_)));
+            assert!(evt.is_owned());
             assert!(guid_eq(
                 &evt.get_event_header().ProviderId,
                 &session.provider_guid
@@ -1007,7 +1007,7 @@ pub(crate) async fn iterate_owned_async<W: AsyncIter>(
     // `next_async()` returns every event, then `None` once ProcessTrace has completed.
     let mut keywords = Vec::new();
     while let Some(evt) = waiter.next_async().await {
-        assert!(matches!(evt, EventRecord::Owned(_)));
+        assert!(evt.is_owned());
         let header = evt.get_event_header();
         if guid_eq(&header.ProviderId, &provider_guid) {
             keywords.push(header.EventDescriptor.Keyword);

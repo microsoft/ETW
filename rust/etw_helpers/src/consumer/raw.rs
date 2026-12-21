@@ -420,9 +420,9 @@ impl Next for EtwEventWaiter {
         // SAFETY: the ETW callback that owns this event is blocked until it is released, which
         // only happens in `release_current` (requires `&mut self`, ending this borrow) or when
         // `self` is dropped.
-        Some(EventOrTimeout::Event(EventRecord::from_ref(unsafe {
-            &*evt
-        })))
+        Some(EventOrTimeout::Event(unsafe {
+            EventRecord::from_ref(&*evt)
+        }))
     }
 }
 
@@ -453,9 +453,9 @@ impl Wait for EtwEventWaiter {
 
         // SAFETY: the ETW callback that owns this event is blocked until `reply` is dropped,
         // which can only happen after `f` has returned (or unwound).
-        if f(EventOrTimeout::Event(EventRecord::from_ref(unsafe {
-            &*evt
-        }))) {
+        if f(EventOrTimeout::Event(unsafe {
+            EventRecord::from_ref(&*evt)
+        })) {
             reply.hr = S_OK;
         }
 
@@ -494,9 +494,9 @@ impl WaitAsync for EtwEventWaiter {
 
         // SAFETY: the ETW callback that owns this event is blocked until `reply` is dropped,
         // which can only happen after `f` has returned (or unwound).
-        if f(EventOrTimeout::Event(EventRecord::from_ref(unsafe {
-            &*evt.0
-        }))) {
+        if f(EventOrTimeout::Event(unsafe {
+            EventRecord::from_ref(&*evt.0)
+        })) {
             reply.hr = S_OK;
         }
 
@@ -589,9 +589,9 @@ impl NextAsync for EtwEventAsyncStream {
         // SAFETY: the ETW callback that owns this event is blocked until it is released, which
         // only happens in `release_current` (requires `&mut self`, ending this borrow) or when
         // `self` is dropped.
-        Some(EventOrTimeout::Event(EventRecord::from_ref(unsafe {
-            &*evt.0
-        })))
+        Some(EventOrTimeout::Event(unsafe {
+            EventRecord::from_ref(&*evt.0)
+        }))
     }
 }
 
@@ -613,7 +613,9 @@ struct OwnedProcessor {
 
 impl EventProcessor for OwnedProcessor {
     fn on_event_raw(&self, evt: &EVENT_RECORD) -> Result<(), crate::Error> {
-        let evt = EventRecordOwned::from_raw(evt);
+        // SAFETY: `OwnedProcessor` is only reachable via `EventConsumer::from_*` (sealed), so
+        // ETW guarantees `evt` and its referenced buffers are valid for this callback.
+        let evt = unsafe { EventRecordOwned::from_raw(evt) };
 
         let mut state = self.shared.lock();
         // Blocks while the queue is full.
@@ -675,7 +677,7 @@ impl Drop for OwnedProcessor {
 /// [`EventConsumer::from_file`](crate::consumer::EventConsumer::from_file) or
 /// [`from_session`](crate::consumer::EventConsumer::from_session).
 ///
-/// Events are always [`EventRecord::Owned`]. Events queued before ProcessTrace completes are
+/// Events are always owned (`evt.is_owned()`). Events queued before ProcessTrace completes are
 /// still returned afterwards. Returning `false` from a `wait_for_single_event*` closure (or panicking
 /// in it) stops the trace and discards any events still queued. Iterating the waiter by value
 /// ([`IntoIterator`]) yields its events as an ordinary [`Iterator`]; with the `futures` feature,
@@ -821,7 +823,7 @@ impl NextOwned for EtwEventWaiterOwned {
     fn next_owned(&mut self, timeout: Option<Duration>) -> Option<EventOrTimeout<'static>> {
         // Once cancelled, the queue stays empty, so this waits for ProcessTrace to complete.
         match self.receive(Deadline::after(timeout)) {
-            Received::Event(evt) => Some(EventOrTimeout::Event(EventRecord::Owned(evt))),
+            Received::Event(evt) => Some(EventOrTimeout::Event(EventRecord::from_owned(evt))),
             Received::Timeout => Some(EventOrTimeout::Timeout),
             Received::Finished => None,
         }
@@ -867,7 +869,7 @@ impl NextOwnedAsync for EtwEventWaiterOwned {
         timeout: Option<Duration>,
     ) -> Option<EventOrTimeout<'static>> {
         match self.receive_async(timeout).await {
-            Received::Event(evt) => Some(EventOrTimeout::Event(EventRecord::Owned(evt))),
+            Received::Event(evt) => Some(EventOrTimeout::Event(EventRecord::from_owned(evt))),
             Received::Timeout => Some(EventOrTimeout::Timeout),
             Received::Finished => None,
         }
@@ -896,11 +898,15 @@ impl WaitAsync for EtwEventWaiterOwned {
 
 #[cfg(feature = "futures")]
 impl PollNextOwned for EtwEventWaiterOwned {
-    fn poll_next_owned(&mut self, cx: &mut Context<'_>) -> Poll<Option<EventRecordOwned>> {
+    fn poll_next_owned(
+        &mut self,
+        cx: &mut Context<'_>,
+        _: SealedToken,
+    ) -> Poll<Option<EventRecord<'static>>> {
         let mut state = self.shared.lock();
         if let Some(evt) = state.queue.pop_front() {
             self.shared.notify_all();
-            return Poll::Ready(Some(evt));
+            return Poll::Ready(Some(EventRecord::from_owned(evt)));
         }
         if state.finished {
             return Poll::Ready(None);

@@ -105,7 +105,8 @@ pub(crate) mod sealed {
         fn poll_next_owned(
             &mut self,
             cx: &mut core::task::Context<'_>,
-        ) -> core::task::Poll<Option<crate::consumer::event_record::EventRecordOwned>>;
+            _: SealedToken,
+        ) -> core::task::Poll<Option<crate::consumer::event_record::EventRecord<'static>>>;
     }
 
     impl<T: NextOwned> Next for T {
@@ -389,9 +390,7 @@ impl<T: sealed::PollNextOwned> futures_core::Stream for OwnedStream<T> {
         mut self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Self::Item>> {
-        self.0
-            .poll_next_owned(cx)
-            .map(|opt| opt.map(EventRecord::Owned))
+        self.0.poll_next_owned(cx, sealed::SealedToken::new())
     }
 }
 
@@ -658,10 +657,13 @@ impl<T: sealed::PollNextOwned> futures_core::Stream for TimedOwnedStream<T> {
         use core::task::Poll;
 
         let this = self.get_mut();
-        match this.consumer.poll_next_owned(cx) {
+        match this
+            .consumer
+            .poll_next_owned(cx, sealed::SealedToken::new())
+        {
             Poll::Ready(Some(evt)) => {
                 this.delay = None;
-                return Poll::Ready(Some(EventOrTimeout::Event(EventRecord::Owned(evt))));
+                return Poll::Ready(Some(EventOrTimeout::Event(evt)));
             }
             Poll::Ready(None) => {
                 this.delay = None;
