@@ -16,8 +16,8 @@
 //! A [`Trace`] queues copies of its events. To borrow each event from ETW instead, opt in to a
 //! [`BorrowedTrace`] with [`TraceBuilder::start_borrowed`]. Both have blocking and async methods.
 //!
-//! To handle events on the ProcessTrace thread yourself, implement [`EventProcessor`] and pass it to
-//! [`ProcessTraceHandle`].
+//! To handle events on the background thread yourself, implement [`EventProcessor`] and pass it to
+//! [`TraceBuilder::start_with`].
 
 mod event_record;
 mod lock;

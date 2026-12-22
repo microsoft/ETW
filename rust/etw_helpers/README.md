@@ -35,8 +35,7 @@ fn main() -> Result<(), etw_helpers::Error> {
 - **Session control** (`etw_helpers::controller`): start sessions with `SessionBuilder` (real-time, log file or in-memory
   buffering), attach to running ones with `get_existing_session`, enable and disable providers, and get statistics such
   as how many events were lost.
-- **Event processing**: `ProcessTraceHandle` passes events to any `EventProcessor`; implement one yourself to handle
-  events directly on the ETW thread.
+- **Event processing**: `start_with()` calls your own `EventProcessor` for each event, directly on the background thread.
 
 No Cargo features are enabled by default:
 
@@ -157,6 +156,29 @@ it. Use it if:
 
 - memory matters, and your events are large and handled slowly (or use a small `buffer_count`); or
 - your events are tens of kilobytes each, where not copying them can be faster. Measure it with your own events.
+
+### Processing events on the background thread
+
+To handle events without passing them to another thread, implement `EventProcessor` and start the trace with it:
+
+```rust
+use etw_helpers::consumer::{EventProcessor, EventRecord, Trace};
+
+struct Print;
+
+impl EventProcessor for Print {
+    fn on_event(&self, evt: EventRecord<'_>) -> Result<(), etw_helpers::Error> {
+        println!("event {}", evt.id());
+        Ok(()) // An error stops the trace
+    }
+}
+
+let trace = Trace::open_file("trace.etl").start_with(Print)?;
+trace.wait()?; // Until the whole file has been read
+```
+
+`start_with()` returns a `ProcessorTrace`, which stops the trace when dropped. `wait_timeout()` and `stop_and_wait()` wait for
+it too.
 
 ### Profiling
 

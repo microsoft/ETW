@@ -20,8 +20,8 @@ pub enum EventOrTimeout<'a> {
 
 /// Opens a trace. Created by [`Trace::open_file`] and [`Trace::open_session`].
 ///
-/// Nothing is opened until [`start`](Self::start) or [`start_borrowed`](Self::start_borrowed) is
-/// called.
+/// Nothing is opened until [`start`](Self::start), [`start_borrowed`](Self::start_borrowed) or
+/// [`start_with`](Self::start_with) is called.
 #[derive(Clone, Debug)]
 #[must_use = "a trace isn't opened until it's started"]
 pub struct TraceBuilder {
@@ -51,7 +51,7 @@ impl TraceBuilder {
         let (receiver, processor) = owned_channel(self.buffer_count);
         Ok(Trace {
             receiver,
-            thread: self.process(processor)?,
+            thread: Thread::new(self.process(processor)?),
         })
     }
 
@@ -63,20 +63,30 @@ impl TraceBuilder {
         let (receiver, processor) = lent_channel();
         Ok(BorrowedTrace {
             receiver,
+            thread: Thread::new(self.process(processor)?),
+        })
+    }
+
+    /// Opens the trace and starts processing it on a background thread, which calls `processor` for
+    /// each event. Use this to handle events directly on that thread; otherwise, [`start`](Self::start)
+    /// is simpler. No events are queued, so [`buffer_count`](Self::buffer_count) has no effect.
+    ///
+    /// Fails if a log file can't be opened. A session that doesn't exist is only reported when the
+    /// trace ends, straight away, because that's when ETW finds out.
+    pub fn start_with(
+        self,
+        processor: impl EventProcessor + 'static,
+    ) -> Result<ProcessorTrace, crate::Error> {
+        Ok(ProcessorTrace {
             thread: self.process(processor)?,
         })
     }
 
-    fn process(&self, processor: impl EventProcessor + 'static) -> Result<Thread, crate::Error> {
-        let handle = if self.is_file {
-            ProcessTraceHandle::from_file(&self.name, processor)
-        } else {
-            ProcessTraceHandle::from_session(&self.name, processor)
-        }?;
-        Ok(Thread {
-            thread: handle.process_trace()?,
-            error_returned: false,
-        })
+    fn process(
+        &self,
+        processor: impl EventProcessor + 'static,
+    ) -> Result<ProcessTraceThread, crate::Error> {
+        ProcessTraceHandle::open(&self.name, self.is_file, processor)?.process_trace()
     }
 }
 
@@ -87,6 +97,13 @@ struct Thread {
 }
 
 impl Thread {
+    fn new(thread: ProcessTraceThread) -> Self {
+        Thread {
+            thread,
+            error_returned: false,
+        }
+    }
+
     // What to return once there are no more events: ProcessTrace's error the first time, so that it
     // can't be missed, and then the end of the trace, so that loops which ignore errors end.
     fn end_of_trace<T>(&mut self) -> Result<Option<T>, crate::Error> {
@@ -112,10 +129,10 @@ impl Thread {
     }
 
     // Dropping `receiver` unblocks any callback waiting on it, so the thread can exit.
-    fn stop_and_wait<R>(self, receiver: R) -> Result<(), crate::Error> {
+    fn stop_and_wait<R>(mut self, receiver: R) -> Result<(), crate::Error> {
         self.thread.stop();
         drop(receiver);
-        self.thread.stop_and_wait()
+        self.thread.wait()
     }
 }
 
@@ -440,5 +457,66 @@ impl BorrowedTrace {
     /// Stops the trace and waits for the background thread to exit; see [`Trace::stop_and_wait`].
     pub fn stop_and_wait(self) -> Result<(), crate::Error> {
         self.thread.stop_and_wait(self.receiver)
+    }
+}
+
+/// A log file or real-time session being processed on a background thread, which calls an
+/// [`EventProcessor`] for each event. Started by [`TraceBuilder::start_with`].
+///
+/// ```no_run
+/// use etw_helpers::consumer::{EventProcessor, EventRecord, Trace};
+///
+/// struct Print;
+///
+/// impl EventProcessor for Print {
+///     fn on_event(&self, evt: EventRecord<'_>) -> Result<(), etw_helpers::Error> {
+///         println!("event {}", evt.id());
+///         Ok(())
+///     }
+/// }
+///
+/// // Waits until the whole file has been read.
+/// Trace::open_file("sample.etl").start_with(Print)?.wait()?;
+/// # Ok::<(), etw_helpers::Error>(())
+/// ```
+///
+/// A trace ends when its log file has been read to the end, its session stops, you
+/// [`stop`](Self::stop) it, or its processor returns an error.
+///
+/// Dropping it stops the trace, without waiting for the background thread. The processor isn't called
+/// for any more events, though it may still be handling one.
+#[must_use = "dropping it stops the trace"]
+pub struct ProcessorTrace {
+    thread: ProcessTraceThread,
+}
+
+impl ProcessorTrace {
+    /// Stops the trace without waiting for the background thread. The processor is still called for
+    /// the events that a real-time session has already buffered, but not for the rest of a log file.
+    /// Does nothing if the trace has already ended.
+    pub fn stop(&self) {
+        self.thread.stop();
+    }
+
+    /// Waits for the trace to end, and for the processor to be dropped. A real-time session's trace
+    /// only ends once something stops it.
+    ///
+    /// Returns the error that ended the trace, if any, including one from the processor. Stopping the
+    /// trace isn't an error. Returns `E_UNEXPECTED` if [`EventProcessor::complete`] or dropping the
+    /// processor panicked.
+    pub fn wait(mut self) -> Result<(), crate::Error> {
+        self.thread.wait()
+    }
+
+    /// Like [`wait`](Self::wait), but returns `None` if the trace is still running after `timeout`.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<Result<(), crate::Error>> {
+        self.thread.wait_timeout(timeout)
+    }
+
+    /// Stops the trace like [`stop`](Self::stop), and then waits for it to end like
+    /// [`wait`](Self::wait).
+    pub fn stop_and_wait(self) -> Result<(), crate::Error> {
+        self.stop();
+        self.wait()
     }
 }

@@ -1,7 +1,8 @@
 //! Functional tests for `Trace`, `BorrowedTrace` and `EventProcessor`, using live ETW sessions.
 
 use std::pin::Pin;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_WMI_INSTANCE_NOT_FOUND};
@@ -9,10 +10,10 @@ use windows_sys::Win32::System::Diagnostics::Etw::TdhGetEventInformation;
 use windows_sys::core::GUID;
 
 use crate::consumer::{
-    BorrowedTrace, EventOrTimeout, EventProcessor, EventRecord, ProcessTraceHandle, Trace,
+    BorrowedTrace, EventOrTimeout, EventProcessor, EventRecord, ProcessorTrace, Trace,
 };
 use crate::controller::{ControlTraceHandle, FileMode, SessionBuilder};
-use crate::error::{E_INVALID_DATA, hresult_from_win32};
+use crate::error::{E_INVALID_DATA, E_UNEXPECTED, hresult_from_win32};
 use crate::test_util::{guid_eq, wait_until_enabled};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -371,16 +372,93 @@ fn processor_error_ends_the_trace() -> TestResult {
     let expected = Err(crate::Error::from_hresult(E_INVALID_DATA));
     let (file_name, _) = write_events_to_file("ProcessorError", 3)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let thread = ProcessTraceHandle::from_file(&file_name, Failing(tx))?.process_trace()?;
+    let trace = Trace::open_file(&file_name).start_with(Failing(tx))?;
     assert_eq!(rx.recv_timeout(WAIT), Ok(expected));
-    assert_eq!(thread.stop_and_wait(), expected);
+    assert_eq!(trace.stop_and_wait(), expected);
 
     let session = RealtimeSession::start("ProcessorErrorRealtime")?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let thread = ProcessTraceHandle::from_session(&session.name, Failing(tx))?.process_trace()?;
+    let trace = Trace::open_session(&session.name).start_with(Failing(tx))?;
     session.write([1]);
     assert_eq!(rx.recv_timeout(WAIT), Ok(expected));
-    assert_eq!(thread.stop_and_wait(), expected);
+    assert_eq!(trace.wait(), expected);
+    Ok(())
+}
+
+struct Counting(GUID, Arc<AtomicUsize>);
+
+impl EventProcessor for Counting {
+    fn on_event(&self, evt: EventRecord<'_>) -> TestResult {
+        if our_keyword(&evt, &self.0).is_some() {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+// Waiting doesn't stop the trace, and only returns once the processor is gone.
+#[test]
+fn processor_trace_waits_for_the_end() -> TestResult {
+    let (file_name, provider_id) = write_events_to_file("ProcessorWait", 200)?;
+    for timeout in [None, Some(WAIT)] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let processor = Counting(provider_id, count.clone());
+        let mut trace = Trace::open_file(&file_name).start_with(processor)?;
+        match timeout {
+            Some(timeout) => assert_eq!(trace.wait_timeout(timeout), Some(Ok(()))),
+            None => trace.wait()?,
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 200);
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    let missing = Trace::open_session("EtwConsumer-Rust-Tests-MissingProcessor");
+    let missing = missing.start_with(Counting(provider_id, Arc::default()))?;
+    assert_eq!(missing.wait(), Err(not_found()));
+    Ok(())
+}
+
+#[test]
+fn processor_trace_wait_timeout_and_stop() -> TestResult {
+    let session = RealtimeSession::start("ProcessorTimeout")?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let processor = Counting(session.provider_id, count.clone());
+    let mut trace = Trace::open_session(&session.name).start_with(processor)?;
+
+    let start = Instant::now();
+    assert_eq!(trace.wait_timeout(SHORT), None);
+    assert!((SHORT..WAIT).contains(&start.elapsed()));
+
+    trace.stop();
+    // The result can be read again.
+    assert_eq!(trace.wait_timeout(WAIT), Some(Ok(())));
+    assert_eq!(trace.wait_timeout(Duration::ZERO), Some(Ok(())));
+    assert_eq!(Arc::strong_count(&count), 1);
+    trace.stop_and_wait()
+}
+
+// A processor that panics after the trace has ended must be reported, not leave callers waiting.
+#[test]
+fn processor_panic_is_reported() -> TestResult {
+    struct Panicking;
+
+    impl EventProcessor for Panicking {
+        fn on_event(&self, _: EventRecord<'_>) -> TestResult {
+            Ok(())
+        }
+
+        fn complete(&self, _: TestResult) {
+            panic!("complete panicked");
+        }
+    }
+
+    let expected = Err(crate::Error::from_hresult(E_UNEXPECTED));
+    let (file_name, _) = write_events_to_file("ProcessorPanic", 1)?;
+    let start = || Trace::open_file(&file_name).start_with(Panicking);
+    assert_eq!(start()?.wait(), expected);
+    let mut trace: ProcessorTrace = start()?;
+    assert_eq!(trace.wait_timeout(WAIT), Some(expected));
+    assert_eq!(trace.wait(), expected);
     Ok(())
 }
 
