@@ -58,18 +58,20 @@ impl<C> EventTrace<C> {
     /// background thread to exit.
     ///
     /// Returns ProcessTrace's result: `Ok` once a log file has been read to the end, or the error
-    /// that stopped ProcessTrace. Returns `E_UNEXPECTED` if the background thread panicked.
+    /// that stopped ProcessTrace (`ERROR_CANCELLED` if this stopped it before the end of a log file).
+    /// Returns `E_UNEXPECTED` if the background thread panicked.
     pub fn stop_and_wait(self) -> Result<(), crate::Error> {
-        let EventTrace {
-            consumer,
-            mut thread,
-        } = self;
-        drop(consumer);
-        thread
-            .stop_and_get_thread()?
-            .join()
-            .unwrap_or_else(|_| Err(crate::Error::from_hresult(E_UNEXPECTED)))
+        stop_and_wait(self.consumer, self.thread)
     }
+}
+
+// Drops `consumer`, which unblocks any callback waiting on it, before waiting for the thread.
+fn stop_and_wait<C>(consumer: C, mut thread: ProcessTraceThread) -> Result<(), crate::Error> {
+    drop(consumer);
+    thread
+        .stop_and_get_thread()?
+        .join()
+        .unwrap_or_else(|_| Err(crate::Error::from_hresult(E_UNEXPECTED)))
 }
 
 // Replaces the consumer's report that ProcessTrace has completed with ProcessTrace's result,
@@ -216,17 +218,39 @@ impl<C: IntoIterator> IntoIterator for EventTrace<C> {
     fn into_iter(self) -> Self::IntoIter {
         EventTraceIntoIter {
             iter: self.consumer.into_iter(),
-            _thread: self.thread,
+            thread: self.thread,
         }
     }
 }
 
 /// An [`Iterator`] over the events of an [`EventTrace`], returned by its
 /// [`into_iter`](IntoIterator::into_iter). Dropping it stops the trace.
+///
+/// The iterator also ends if the trace fails, for example because the session doesn't exist. To find
+/// out, iterate by reference and then call [`stop_and_wait`](Self::stop_and_wait):
+///
+/// ```no_run
+/// use etw_helpers::consumer::{EtwEventWaiter, EventConsumer};
+///
+/// let mut events = EventConsumer::from_session("my-session", EtwEventWaiter::new(1024))?.into_iter();
+/// for evt in &mut events {
+///     println!("event {}", evt.get_event_header().EventDescriptor.Id);
+/// }
+/// events.stop_and_wait()?;
+/// # Ok::<(), etw_helpers::Error>(())
+/// ```
 pub struct EventTraceIntoIter<I> {
     // Declared first, so it's dropped before the trace is stopped.
     iter: I,
-    _thread: ProcessTraceThread,
+    thread: ProcessTraceThread,
+}
+
+impl<I> EventTraceIntoIter<I> {
+    /// Stops the trace, discarding any remaining events, and waits for the background thread to
+    /// exit. Returns ProcessTrace's result, like [`EventTrace::stop_and_wait`].
+    pub fn stop_and_wait(self) -> Result<(), crate::Error> {
+        stop_and_wait(self.iter, self.thread)
+    }
 }
 
 impl<I: Iterator> Iterator for EventTraceIntoIter<I> {
@@ -244,33 +268,50 @@ impl<I: Iterator> Iterator for EventTraceIntoIter<I> {
 #[cfg(feature = "futures")]
 impl<C: IntoEventStream> IntoEventStream for EventTrace<C> {
     type Item = C::Item;
+    type Stream = EventTraceStream<C::Stream>;
 
     /// The stream owns the trace, and dropping it stops the trace.
-    fn into_stream(self) -> impl futures_core::Stream<Item = C::Item> {
-        TraceStream {
+    fn into_stream(self) -> Self::Stream {
+        EventTraceStream {
             stream: self.consumer.into_stream(),
-            _thread: self.thread,
+            thread: self.thread,
         }
     }
 }
 
+/// A [`Stream`](futures_core::Stream) over the events of an [`EventTrace`], returned by its
+/// [`into_stream`](IntoEventStream::into_stream). Dropping it stops the trace.
+///
+/// The stream also ends if the trace fails, for example because the session doesn't exist. To find
+/// out, call [`stop_and_wait`](Self::stop_and_wait) once it has ended.
 #[cfg(feature = "futures")]
-struct TraceStream<S> {
+pub struct EventTraceStream<S> {
     // Declared first, so it's dropped before the trace is stopped.
     stream: S,
-    _thread: ProcessTraceThread,
+    thread: ProcessTraceThread,
 }
 
 #[cfg(feature = "futures")]
-impl<S: futures_core::Stream> futures_core::Stream for TraceStream<S> {
+impl<S> EventTraceStream<S> {
+    /// Stops the trace, discarding any remaining events, and waits for the background thread to
+    /// exit. Returns ProcessTrace's result, like [`EventTrace::stop_and_wait`].
+    ///
+    /// This blocks, but only briefly once the stream has ended.
+    pub fn stop_and_wait(self) -> Result<(), crate::Error> {
+        stop_and_wait(self.stream, self.thread)
+    }
+}
+
+#[cfg(feature = "futures")]
+impl<S: futures_core::Stream> futures_core::Stream for EventTraceStream<S> {
     type Item = S::Item;
 
     fn poll_next(
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<S::Item>> {
-        // SAFETY: structural pin projection to `stream`; `TraceStream` never moves `stream` after
-        // pinning and has no custom `Drop` that could move it.
+        // SAFETY: structural pin projection to `stream`; `EventTraceStream` never moves `stream`
+        // after pinning and has no custom `Drop` that could move it.
         let stream = unsafe { self.map_unchecked_mut(|s| &mut s.stream) };
         stream.poll_next(cx)
     }

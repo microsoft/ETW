@@ -36,9 +36,10 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
     let mut count = 0;
     let mut largest: Option<EventRecord<'static>> = None;
     // A trace of owned events converts into a standard iterator, so it works with `for` loops and
-    // iterator combinators. The loop ends once the whole file has been read, and the trace stops
-    // when the loop is done with it.
-    for evt in waiter {
+    // iterator combinators. The loop ends once the whole file has been read. Looping over
+    // `&mut events` keeps the iterator, so we can check for errors afterwards.
+    let mut events = waiter.into_iter();
+    for evt in &mut events {
         count += 1;
 
         // Owned events don't borrow anything, so they can be kept as they are.
@@ -54,7 +55,10 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
         print_event("largest", evt);
     }
 
-    Ok(())
+    // Stop the trace and wait for the background thread to exit. The loop also ends if ETW fails to
+    // read the whole file, and this reports the error. (Dropping `events` also stops the trace, but
+    // without waiting or reporting errors.)
+    events.stop_and_wait()
 }
 
 /// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
@@ -86,9 +90,7 @@ fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
         kept.len()
     );
 
-    // Stop the trace and wait for the background thread to exit. This reports any error that
-    // stopped ETW from reading the whole file. (Dropping `waiter` also stops the trace, but
-    // without waiting or reporting errors.)
+    // As above, report any error that stopped ETW from reading the whole file.
     waiter.stop_and_wait()
 }
 

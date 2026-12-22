@@ -93,9 +93,11 @@ pub(crate) mod sealed {
 /// use etw_helpers::consumer::{EtwEventWaiter, EventConsumer};
 ///
 /// let waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new(1024))?;
-/// for evt in waiter {
+/// let mut events = waiter.into_iter();
+/// for evt in &mut events {
 ///     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 /// }
+/// events.stop_and_wait()?; // Reports any error that ended the trace
 /// # Ok::<(), etw_helpers::Error>(())
 /// ```
 ///
@@ -341,9 +343,12 @@ pub trait IntoEventStream {
     /// created with a timeout.
     type Item;
 
+    /// The stream that [`into_stream`](Self::into_stream) returns.
+    type Stream: futures_core::Stream<Item = Self::Item>;
+
     /// Converts `self` into a stream of its events, which ends once ProcessTrace has completed and
     /// every queued event has been returned.
-    fn into_stream(self) -> impl futures_core::Stream<Item = Self::Item>;
+    fn into_stream(self) -> Self::Stream;
 }
 
 /// An [`Iterator`] over the events of a consumer of owned events, returned by its

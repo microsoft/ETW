@@ -938,7 +938,9 @@ impl Iterator for OwnedIter<WithTimeout<EtwEventWaiter>> {
 }
 
 #[cfg(feature = "futures")]
-struct OwnedStream(EtwEventWaiter);
+/// A [`Stream`](futures_core::Stream) over the events of an [`EtwEventWaiter`], returned by its
+/// [`into_stream`](IntoEventStream::into_stream).
+pub struct OwnedStream(EtwEventWaiter);
 
 #[cfg(feature = "futures")]
 impl futures_core::Stream for OwnedStream {
@@ -952,14 +954,17 @@ impl futures_core::Stream for OwnedStream {
 #[cfg(feature = "futures")]
 impl IntoEventStream for EtwEventWaiter {
     type Item = EventRecord<'static>;
+    type Stream = OwnedStream;
 
-    fn into_stream(self) -> impl futures_core::Stream<Item = EventRecord<'static>> {
+    fn into_stream(self) -> OwnedStream {
         OwnedStream(self)
     }
 }
 
 #[cfg(feature = "futures")]
-struct TimedOwnedStream {
+/// A [`Stream`](futures_core::Stream) over the events of an [`EtwEventWaiter`] created with a timeout,
+/// returned by its [`into_stream`](IntoEventStream::into_stream).
+pub struct TimedOwnedStream {
     consumer: EtwEventWaiter,
     timeout: Duration,
     // When the current wait times out; `None` between waits.
@@ -1032,8 +1037,9 @@ impl futures_core::Stream for TimedOwnedStream {
 #[cfg(feature = "futures")]
 impl IntoEventStream for WithTimeout<EtwEventWaiter> {
     type Item = EventOrTimeout<'static>;
+    type Stream = TimedOwnedStream;
 
-    fn into_stream(self) -> impl futures_core::Stream<Item = EventOrTimeout<'static>> {
+    fn into_stream(self) -> TimedOwnedStream {
         TimedOwnedStream {
             consumer: self.consumer,
             timeout: self.timeout,

@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
 use windows_sys::core::GUID;
 
 #[cfg(feature = "futures")]
@@ -17,7 +18,7 @@ use crate::consumer::{
     ProcessTraceHandle,
 };
 use crate::controller::{ControlTraceHandle, FileMode, SessionBuilder};
-use crate::error::{E_CANCELLED, S_OK};
+use crate::error::{E_CANCELLED, S_OK, hresult_from_win32};
 use crate::test_util::{guid_eq, wait_until_enabled};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -720,6 +721,30 @@ fn into_iter() -> Result<(), crate::Error> {
     Ok(())
 }
 
+// Opening a session that doesn't exist only fails once ProcessTrace runs, which ends the iterator.
+#[test]
+fn into_iter_reports_trace_result() -> Result<(), crate::Error> {
+    let mut iter =
+        EventConsumer::from_session("EtwConsumer-Rust-Tests-Missing", EtwEventWaiter::new(16))?
+            .into_iter();
+    assert_eq!(iter.by_ref().count(), 0);
+    assert_eq!(
+        iter.stop_and_wait().unwrap_err().code(),
+        hresult_from_win32(ERROR_WMI_INSTANCE_NOT_FOUND)
+    );
+
+    let (file_name, _) = write_events_to_file("IntoIterResult", 200)?;
+    let mut iter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?.into_iter();
+    assert!(iter.by_ref().count() >= 200);
+    iter.stop_and_wait()?;
+
+    // Stopping early must unblock a callback waiting for room in the queue.
+    let mut iter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(1))?.into_iter();
+    assert!(iter.next().is_some());
+    assert_eq!(iter.stop_and_wait().unwrap_err().code(), E_CANCELLED);
+    Ok(())
+}
+
 #[test]
 fn owned_timed_wait() -> Result<(), crate::Error> {
     run_timed_wait("TimedWait-Owned", |timeout| {
@@ -1060,6 +1085,29 @@ async fn into_stream() -> Result<(), crate::Error> {
         .await;
     assert_eq!(keywords, [1, 2, 3]);
     Ok(())
+}
+
+#[cfg(feature = "futures")]
+#[tokio::test]
+async fn into_stream_reports_trace_result() -> Result<(), crate::Error> {
+    use futures::StreamExt;
+
+    const MISSING: &str = "EtwConsumer-Rust-Tests-MissingAsync";
+    let not_found = hresult_from_win32(ERROR_WMI_INSTANCE_NOT_FOUND);
+
+    let mut stream = EventConsumer::from_session(MISSING, EtwEventWaiter::new(16))?.into_stream();
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.stop_and_wait().unwrap_err().code(), not_found);
+
+    let timed = EtwEventWaiter::new_with_timeout(16, WAIT);
+    let mut stream = EventConsumer::from_session(MISSING, timed)?.into_stream();
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.stop_and_wait().unwrap_err().code(), not_found);
+
+    let (file_name, _) = write_events_to_file("IntoStreamResult", 3)?;
+    let mut stream = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?.into_stream();
+    assert!(stream.by_ref().count().await >= 3);
+    stream.stop_and_wait()
 }
 
 #[cfg(feature = "futures")]

@@ -58,7 +58,8 @@ The consumers' APIs are trait methods, so import the traits (`use etw_helpers::c
 An `EventTrace<C>` owns the background thread and implements each of these traits (and `IntoIterator`) that its
 consumer `C` does. Dropping it stops the trace, and `stop()` stops it without dropping the consumer (a real-time trace still delivers its
 buffered events); `stop_and_wait()` also waits for the thread and returns ProcessTrace's
-result.
+result. The iterator from `into_iter()` and the stream from `into_stream()` own the trace in turn, and have
+`stop_and_wait()` too.
 
 The waiter comes in two kinds:
 
@@ -149,10 +150,16 @@ calling `into_owned()`:
 let waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new(1024))?;
 
 // Ends once ProcessTrace has completed.
-for evt in waiter {
+let mut events = waiter.into_iter();
+for evt in &mut events {
     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 }
+
+// The loop also ends if the trace fails; this reports the error.
+events.stop_and_wait()?;
 ```
+
+`for evt in waiter` works too, but then a failed trace looks the same as one that ended normally.
 
 ### Borrowing events
 
@@ -178,7 +185,8 @@ it. Use it if:
 
 With the `futures` feature, both waiters offer a lending `next_async()` as an `async fn`
 (`EventIteratorAsync`) and the async closure API (`EventWaiterAsync`, alongside their blocking APIs).
-`into_stream()` (`IntoEventStream`) turns an `EtwEventWaiter` into a `futures::Stream`.
+`into_stream()` (`IntoEventStream`) turns a trace of owned events into a `futures::Stream`. As with the iterator, call
+its `stop_and_wait()` once it ends to find out whether the trace failed.
 Timeouts use [futures-timer](https://crates.io/crates/futures-timer), so they don't
 depend on a particular executor.
 

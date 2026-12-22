@@ -46,7 +46,9 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
     let start = Instant::now();
     let mut count = 0;
     let mut quiet_seconds = 0;
-    for evt in trace {
+    // Looping over `&mut events` keeps the iterator, so we can check for errors afterwards.
+    let mut events = trace.into_iter();
+    for evt in &mut events {
         match evt {
             // Owned events don't borrow anything, so they could be kept as they are.
             EventOrTimeout::Event(evt) => {
@@ -59,8 +61,7 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
             EventOrTimeout::Timeout => quiet_seconds += 1,
         }
 
-        // Stop after 10 seconds, or once the session has been quiet for 5. Leaving the loop drops
-        // the iterator, which stops the trace.
+        // Stop after 10 seconds, or once the session has been quiet for 5.
         if quiet_seconds == 5 {
             println!("No events for 5 seconds");
             break;
@@ -71,7 +72,9 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
     }
     println!("Read {count} owned events");
 
-    Ok(())
+    // Stop the trace, wait for the background thread to exit, and report any error that ended it,
+    // such as the session not existing.
+    events.stop_and_wait()
 }
 
 /// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you

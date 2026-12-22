@@ -41,17 +41,22 @@ async fn read_owned_stream() -> Result<(), etw_helpers::Error> {
     let waiter = EventConsumer::from_file(FILE_NAME, consumer)?;
 
     // `into_stream()` converts the trace into a `futures::Stream` of owned events, which ends once
-    // the whole file has been read; the trace stops when the stream is dropped. Here, `fold`
-    // counts the events and their payload bytes.
-    let (count, payload_bytes) = waiter
-        .into_stream()
+    // the whole file has been read. Here, `fold` counts the events and their payload bytes;
+    // `by_ref()` keeps the stream, so we can check for errors afterwards.
+    let mut events = waiter.into_stream();
+    let (count, payload_bytes) = events
+        .by_ref()
         .fold((0, 0), |(count, bytes), evt| async move {
             (count + 1, bytes + evt.get_user_data().len())
         })
         .await;
     println!("Read {count} owned events with {payload_bytes} bytes of payload in total");
 
-    Ok(())
+    // Stop the trace and wait for the background thread to exit. The stream also ends if ETW fails
+    // to read the whole file, and this reports the error; ETW has already finished, so it doesn't
+    // block for long. (Dropping `events` also stops the trace, but without waiting or reporting
+    // errors.)
+    events.stop_and_wait()
 }
 
 /// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
@@ -75,9 +80,7 @@ async fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
     }
     println!("Read {count} borrowed events");
 
-    // Stop the trace and wait for the background thread to exit. This reports any error that
-    // stopped ETW from reading the whole file; ETW has already finished, so it doesn't block for
-    // long. (Dropping `stream` also stops the trace, but without waiting or reporting errors.)
+    // As above, report any error that stopped ETW from reading the whole file.
     stream.stop_and_wait()
 }
 

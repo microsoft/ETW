@@ -32,7 +32,11 @@ pub mod prelude {
 }
 
 pub use event_record::*;
+#[cfg(feature = "futures")]
+pub use event_trace::EventTraceStream;
 pub use event_trace::{EventTrace, EventTraceIntoIter};
 pub use event_waiter::*;
 pub use processtrace::*;
 pub use waiter::{EtwEventWaiter, EtwEventWaiterBorrowed};
+#[cfg(feature = "futures")]
+pub use waiter::{OwnedStream, TimedOwnedStream};
