@@ -6,16 +6,16 @@ Rust (edition 2024, MSRV 1.95) helper library for controlling and consuming Wind
 
 ```powershell
 cargo build                     # CI also builds on Linux (build only, no tests)
-cargo test                      # Windows only; what CI runs on windows-latest
+cargo test --features futures   # Windows only; what CI runs on windows-latest
 cargo clippy --all-targets --all-features
 cargo fmt                       # run after making edits
 
 # Single test (unit tests live in #[cfg(test)] mod tests inside each src file)
-cargo test --lib consumer::tests::consume_event
-cargo test --test sessions create_session   # integration tests in tests/sessions.rs
+cargo test --lib consumer::tests::iterate_file
+cargo test --test sessions starting_replaces   # integration tests in tests/sessions.rs
 
-# Feature subsets (default = futures; hotpath and hotpath-alloc are opt-in)
-cargo build --no-default-features   # without Trace::into_stream (CI checks this)
+# No features are enabled by default: futures (Trace::into_stream), hotpath and hotpath-alloc are opt-in
+cargo build --features futures
 
 # Profiling with hotpath-rs (see "Profiling" below)
 cargo run --release --example profile --features hotpath

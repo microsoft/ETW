@@ -38,11 +38,13 @@ fn main() -> Result<(), etw_helpers::Error> {
 - **Event processing**: `ProcessTraceHandle` passes events to any `EventProcessor`; implement one yourself to handle
   events directly on the ETW thread.
 
-| Cargo feature | Enabled by default | Provides |
-|---|---|---|
-| `futures` | yes | `Trace::into_stream()`. The other async methods are always available |
-| `hotpath` | no | Profiling instrumentation via [hotpath-rs](https://hotpath.rs); without this feature, hotpath isn't a dependency at all |
-| `hotpath-alloc` | no | `hotpath`, plus per-function allocation tracking |
+No Cargo features are enabled by default:
+
+| Cargo feature | Provides |
+|---|---|
+| `futures` | `Trace::into_stream()`. The other async methods are always available |
+| `hotpath` | Profiling instrumentation via [hotpath-rs](https://hotpath.rs); without this feature, hotpath isn't a dependency at all |
+| `hotpath-alloc` | `hotpath`, plus per-function allocation tracking |
 
 Win32 types such as `EVENT_RECORD` and `GUID` come from [windows-sys](https://crates.io/crates/windows-sys). Errors are
 `etw_helpers::Error`, which wraps an `HRESULT` (`code()`); Win32 error codes are converted with `HRESULT_FROM_WIN32`
@@ -58,11 +60,11 @@ For complete, commented programs, see `examples/basic_sync.rs` and `examples/bas
 
 ```powershell
 cargo run --example basic_sync
-cargo run --example basic_async
+cargo run --example basic_async --features futures
 cargo run --example basic_realtime
 ```
 
-### Reading events
+### Reading events from a file
 
 Loop over a trace as above, or call `next()`, which returns `None` once the trace has ended:
 
@@ -73,15 +75,8 @@ while let Some(evt) = trace.next()? {
 }
 ```
 
-ETW runs ahead while you handle each event, until `buffer_count` events (1024 by default) are queued. The trace takes all
-the queued events at once, so up to twice that many can be in memory.
-
-A trace ends when its log file has been read to the end, its session stops, or you stop it. If it ends for any other
-reason, you get the error once, from `next()` or as the last item of the loop. In particular, a session that doesn't exist
-is only reported when you get the first event.
-
-To stop a trace early, just drop it. `stop()` stops it without discarding the events that a real-time session has already
-buffered, so keep getting events until there are no more. `stop_and_wait()` waits for the background thread to exit.
+A background thread reads ahead while you handle each event, and waits once `buffer_count` events (1024 by default) are
+queued. The trace takes all the queued events at once, so up to twice that many can be in memory.
 
 ### Reading a real-time session
 
@@ -115,6 +110,15 @@ while let Some(evt) = trace.next_timeout(Duration::from_secs(5))? {
 
 `SessionBuilder::new_file_mode` starts a session that writes a log file, which can deliver events in real time too.
 
+### Ending a trace
+
+A trace ends when its log file has been read to the end, its session stops, or you stop it. If it ends for any other
+reason, you get the error once, from `next()` or as the last item of the loop. In particular, a session that doesn't exist
+is only reported when you get the first event.
+
+To stop a trace early, just drop it. `stop()` stops it without discarding the events that a real-time session has already
+buffered, so keep getting events until there are no more. `stop_and_wait()` waits for the background thread to exit.
+
 ### Async
 
 `next_async()` works with any executor. Giving up on it doesn't lose an event, so you can use it in `select!`, or with
@@ -128,13 +132,14 @@ while let Ok(evt) = tokio::time::timeout(Duration::from_secs(5), trace.next_asyn
 }
 ```
 
-`into_stream()` converts a trace into a `futures::Stream`, whose items are `Result`s like those of a `for` loop.
+With the `futures` feature, `into_stream()` converts a trace into a `futures::Stream`, whose items are `Result`s like those
+of a `for` loop.
 
 ### Borrowing events
 
 `start_borrowed()` returns a `BorrowedTrace`, which reads each event straight from the ETW buffer instead of copying it. It
 has the same methods as `Trace`, but it isn't an iterator or a stream, because each event borrows the trace until you move
-on. ETW waits while you handle each one. Use `into_owned()` to keep an event:
+on. The background thread waits while you handle each one. Use `into_owned()` to keep an event:
 
 ```rust
 let mut trace = Trace::open_file("trace.etl").start_borrowed()?;

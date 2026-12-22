@@ -9,9 +9,9 @@ authors = ["Kyle Sabo", "Microsoft"]
 repository = "https://github.com/microsoft/etw"
 
 [features]
+default = []
 # `Trace::into_stream`. The other async methods don't need it.
 futures = ["dep:futures-core"]
-default = ["futures"]
 # Profiling with hotpath-rs (https://hotpath.rs). Without this feature, the hotpath dependency isn't included at all.
 hotpath = ["dep:hotpath", "hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]

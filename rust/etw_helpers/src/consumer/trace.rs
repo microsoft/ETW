@@ -33,9 +33,10 @@ pub struct TraceBuilder {
 impl TraceBuilder {
     /// Sets how many events [`start`](Self::start) queues. Defaults to 1024.
     ///
-    /// ETW waits while the queue is full. The trace takes all the queued events at once, so up to
-    /// `event_count` more can be queued while it returns those. With 0, each event is handed over
-    /// directly, but ETW still doesn't wait for it to be handled.
+    /// The background thread waits while the queue is full. The trace takes all the queued events
+    /// at once, so up to `event_count` more can be queued while it returns those. With 0, each
+    /// event is handed over directly, but the background thread still doesn't wait for it to be
+    /// handled.
     pub fn buffer_count(mut self, event_count: usize) -> Self {
         self.buffer_count = event_count;
         self
@@ -55,9 +56,9 @@ impl TraceBuilder {
     }
 
     /// Like [`start`](Self::start), but lends each event straight from the ETW buffer instead of
-    /// copying it, which blocks ETW until you move on to the next one. See [`BorrowedTrace`] for when
-    /// that's worthwhile. No events are queued, so [`buffer_count`](Self::buffer_count) has no
-    /// effect.
+    /// copying it, which blocks the background thread until you move on to the next one. See
+    /// [`BorrowedTrace`] for when that's worthwhile. No events are queued, so
+    /// [`buffer_count`](Self::buffer_count) has no effect.
     pub fn start_borrowed(self) -> Result<BorrowedTrace, crate::Error> {
         let (receiver, processor) = lent_channel();
         Ok(BorrowedTrace {
@@ -332,8 +333,9 @@ impl futures_core::Stream for TraceStream {
     }
 }
 
-/// Like [`Trace`], but lends each event straight from the ETW buffer instead of copying it. ETW waits
-/// until you move on to the next event. Opt in to it with [`TraceBuilder::start_borrowed`].
+/// Like [`Trace`], but lends each event straight from the ETW buffer instead of copying it. The
+/// background thread waits until you move on to the next event. Opt in to it with
+/// [`TraceBuilder::start_borrowed`].
 ///
 /// Prefer [`Trace`] unless you need one of these:
 ///

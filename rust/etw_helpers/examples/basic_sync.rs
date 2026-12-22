@@ -19,8 +19,9 @@ fn main() -> Result<(), etw_helpers::Error> {
     read_borrowed_events()
 }
 
-/// By default, events are copied out of ETW's buffers into a queue, so ETW can keep reading the file
-/// while you handle earlier events, and you can keep the events for as long as you like.
+/// By default, events are copied out of ETW's buffers into a queue, so a background thread can keep
+/// reading the file while you handle earlier events, and you can keep the events for as long as you
+/// like.
 fn read_owned_events() -> Result<(), etw_helpers::Error> {
     // Open the log file and start reading it on a background thread, which queues up to 1024 events
     // (the default). The thread stops when the trace is dropped.
@@ -49,9 +50,9 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
     Ok(())
 }
 
-/// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
-/// handle each one. For typical small events that's slower than copying them, so only opt in to it if
-/// your events are large.
+/// Borrowed events are read straight from ETW's buffers, without copying, but the background thread
+/// waits while you handle each one. For typical small events that's slower than copying them, so only
+/// opt in to it if your events are large.
 fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
     let mut trace = Trace::open_file(FILE_NAME).start_borrowed()?;
 

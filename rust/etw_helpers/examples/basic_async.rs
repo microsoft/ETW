@@ -3,7 +3,7 @@
 //! buffers. See `basic_sync.rs` for the blocking version.
 //!
 //! ```powershell
-//! cargo run --example basic_async
+//! cargo run --example basic_async --features futures
 //! ```
 //!
 //! Reads `sample.etl` from the current directory; any ETW log file works, such as one recorded
@@ -46,9 +46,9 @@ async fn read_owned_events() -> Result<(), etw_helpers::Error> {
     Ok(())
 }
 
-/// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
-/// handle each one. For typical small events that's slower than copying them, so only opt in to it if
-/// your events are large.
+/// Borrowed events are read straight from ETW's buffers, without copying, but the background thread
+/// waits while you handle each one. For typical small events that's slower than copying them, so only
+/// opt in to it if your events are large.
 async fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
     let mut trace = Trace::open_file(FILE_NAME).start_borrowed()?;
 
