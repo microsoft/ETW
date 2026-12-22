@@ -404,8 +404,7 @@ impl Drop for ProcessTraceThread {
 pub trait EventProcessor: Send + Sync {
     /// Called on the ProcessTrace thread for each event.
     ///
-    /// `evt` borrows ETW's buffers, so use [`EventRecord::into_owned`] to keep it. It always has an
-    /// [`EVENT_RECORD`](EventRecord::as_raw).
+    /// `evt` borrows ETW's buffers, so use [`EventRecord::into_owned`] to keep it.
     ///
     /// Returning an error stops the trace, which then ends with that error. Don't panic: ETW calls this from C, which a panic can't
     /// unwind through, so a panic aborts the process. Use [`std::panic::catch_unwind`] around code

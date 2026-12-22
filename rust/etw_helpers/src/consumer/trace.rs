@@ -337,8 +337,6 @@ impl futures_core::Stream for TraceStream {
 ///
 /// Prefer [`Trace`] unless you need one of these:
 ///
-/// - The original `EVENT_RECORD`, for APIs such as `TdhGetEventInformation`: only borrowed events
-///   return it from [`EventRecord::as_raw`].
 /// - Less memory: no events are queued, which matters if they're large and handled slowly.
 /// - Speed with large events (tens of kilobytes). For smaller ones, handing each event over between
 ///   threads costs more than copying it.

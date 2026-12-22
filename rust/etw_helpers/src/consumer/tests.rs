@@ -4,7 +4,8 @@ use std::pin::Pin;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_WMI_INSTANCE_NOT_FOUND};
+use windows_sys::Win32::System::Diagnostics::Etw::TdhGetEventInformation;
 use windows_sys::core::GUID;
 
 use crate::consumer::{
@@ -124,7 +125,7 @@ fn iterate_file() -> TestResult {
     let mut kept = Vec::new();
     for evt in Trace::open_file(&file_name).buffer_count(1).start()? {
         let evt = evt?;
-        assert!(evt.is_owned() && evt.as_raw().is_none());
+        assert!(evt.is_owned());
         kept.push(evt);
     }
     let keywords = kept.iter().filter_map(|evt| our_keyword(evt, &provider_id));
@@ -156,11 +157,50 @@ fn borrowed_file() -> TestResult {
     let mut trace = Trace::open_file(&file_name).start_borrowed()?;
     let mut keywords = Vec::new();
     while let Some(evt) = trace.next()? {
-        assert!(evt.is_borrowed() && evt.as_raw().is_some());
+        assert!(evt.is_borrowed());
         keywords.extend(our_keyword(&evt, &provider_id));
     }
     assert_eq!(keywords, [1, 2, 3]);
     trace.stop_and_wait()
+}
+
+// Windows APIs must be able to decode an owned event, even after its trace is gone.
+#[test]
+fn tdh_decodes_owned_events_like_borrowed_ones() -> TestResult {
+    fn event_information(evt: &EventRecord<'_>) -> (u32, Vec<u64>) {
+        let get = |info: *mut u64, size: &mut u32| unsafe {
+            TdhGetEventInformation(evt.as_raw(), 0, std::ptr::null(), info.cast(), size)
+        };
+        let mut size = 0;
+        let err = get(std::ptr::null_mut(), &mut size);
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return (err, Vec::new());
+        }
+        let mut info = vec![0u64; (size as usize).div_ceil(8)];
+        (get(info.as_mut_ptr(), &mut size), info)
+    }
+
+    let (file_name, provider_id) = write_events_to_file("Tdh", 3)?;
+    let mut trace = Trace::open_file(&file_name).start_borrowed()?;
+    let mut events = Vec::new();
+    while let Some(evt) = trace.next()? {
+        let expected = event_information(&evt);
+        let deserialized = EventRecord::from_serialized(&evt.to_serialized())?;
+        events.push((evt.into_owned(), deserialized, expected));
+    }
+    drop(trace);
+
+    let mut decoded = 0;
+    for (owned, deserialized, expected) in &events {
+        assert_eq!(event_information(owned), *expected);
+        assert_eq!(event_information(deserialized), *expected);
+        if our_keyword(owned, &provider_id).is_some() {
+            assert_eq!(expected.0, 0);
+            decoded += 1;
+        }
+    }
+    assert_eq!(decoded, 3);
+    Ok(())
 }
 
 // Stopping a trace that has already completed must preserve the events still queued.

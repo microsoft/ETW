@@ -51,7 +51,7 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
 
 /// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
 /// handle each one. For typical small events that's slower than copying them, so only opt in to it if
-/// you need the original `EVENT_RECORD` (`as_raw()`), or your events are large.
+/// your events are large.
 fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
     let mut trace = Trace::open_file(FILE_NAME).start_borrowed()?;
 

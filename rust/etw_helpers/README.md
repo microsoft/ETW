@@ -29,7 +29,8 @@ fn main() -> Result<(), etw_helpers::Error> {
 - **Reading events** (`etw_helpers::consumer`): `Trace::open_file` / `Trace::open_session` read a `.etl` file or a
   real-time session on a background thread, with blocking and async methods to get its events.
 - **Event records**: `EventRecord` has accessors for the event's provider, ID, timestamp and so on, its payload and its
-  extended data items. `to_serialized()` / `EventRecord::from_serialized()` convert it to and from bytes in the
+  extended data items. `as_raw()` returns it as an `EVENT_RECORD`, for APIs such as `TdhGetEventInformation`.
+  `to_serialized()` / `EventRecord::from_serialized()` convert it to and from bytes in the
   `TDH_SERIALIZED_EVENT_RECORD` format used by `TdhEx1SerializeEventRecord`.
 - **Session control** (`etw_helpers::controller`): start sessions with `SessionBuilder` (real-time, log file or in-memory
   buffering), attach to running ones with `get_existing_session`, enable and disable providers, and get statistics such
@@ -139,7 +140,7 @@ on. ETW waits while you handle each one. Use `into_owned()` to keep an event:
 let mut trace = Trace::open_file("trace.etl").start_borrowed()?;
 let mut kept = Vec::new();
 while let Some(evt) = trace.next()? {
-    let record = evt.as_raw(); // Some(&EVENT_RECORD)
+    println!("event {}", evt.id());
     if evt.id() == 1 {
         kept.push(evt.into_owned());
     }
@@ -149,8 +150,6 @@ while let Some(evt) = trace.next()? {
 For typical events this is slower than the default, because handing each event over between threads costs more than copying
 it. Use it if:
 
-- you need the original `EVENT_RECORD`, for APIs such as `TdhGetEventInformation` (`as_raw()` returns `None` for owned
-  events);
 - memory matters, and your events are large and handled slowly (or use a small `buffer_count`); or
 - your events are tens of kilobytes each, where not copying them can be faster. Measure it with your own events.
 

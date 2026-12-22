@@ -164,13 +164,11 @@ pub(crate) struct LentProcessor {
 
 impl EventProcessor for LentProcessor {
     fn on_event(&self, evt: EventRecord<'_>) -> Result<(), crate::Error> {
-        let evt = evt.as_raw().expect("ETW delivers borrowed events");
-
         let mut state = self.shared.lock();
         if state.cancelled {
             return Err(E_CANCELLED.into_error());
         }
-        state.slot = Slot::Ready(EventPtr(evt));
+        state.slot = Slot::Ready(EventPtr(evt.as_raw()));
         if let Some(waker) = state.waker.take() {
             state.unlock_and_notify_one();
             let wake_panicked = wake_waker(waker);
