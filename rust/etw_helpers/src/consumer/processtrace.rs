@@ -8,16 +8,17 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, GetLastError},
+    Foundation::{ERROR_INVALID_HANDLE, ERROR_SUCCESS, GetLastError},
     System::Diagnostics::Etw::*,
 };
 
 use crate::consumer::lock::Lock;
+use crate::name::{NAME_LEN, encode_name};
 
 #[repr(C)]
 struct EventTraceLogFile {
     props: EVENT_TRACE_LOGFILEW,
-    name: [u16; 1024],
+    name: [u16; NAME_LEN],
 }
 
 struct SharedThreadData {
@@ -47,6 +48,11 @@ impl SharedThreadData {
         if handle != INVALID_TRACE_HANDLE {
             let _ = unsafe { CloseTrace(PROCESSTRACE_HANDLE { Value: handle }) };
         }
+    }
+
+    // Whether the trace has been closed (or was never opened).
+    fn is_closed(&self) -> bool {
+        self.session_handle.load(Ordering::Acquire) == INVALID_TRACE_HANDLE
     }
 
     // Stops delivering events to the processor. For real-time sessions, also closes the trace so
@@ -121,23 +127,28 @@ where
 {
     /// Opens the running real-time session `session_name`, delivering its events to `processor`.
     ///
-    /// # Panics
-    ///
-    /// Panics if `session_name` is empty or 1024 or more UTF-16 code units long.
+    /// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or
+    /// is 1024 or more UTF-16 code units long.
     pub fn from_session(session_name: &str, processor: C) -> Result<Self, crate::Error> {
         Self::create(session_name, false, processor)
     }
 
     /// Opens the `.etl` log file `file_name`, delivering its events to `processor`.
     ///
-    /// # Panics
-    ///
-    /// Panics if `file_name` is empty or 1024 or more UTF-16 code units long.
+    /// Fails with `ERROR_INVALID_PARAMETER` if `file_name` is empty, contains a nul character, or is
+    /// 1024 or more UTF-16 code units long.
     pub fn from_file(file_name: &str, processor: C) -> Result<Self, crate::Error> {
         Self::create(file_name, true, processor)
     }
 
     fn create(name: &str, is_file: bool, processor: C) -> Result<Self, crate::Error> {
+        if name.is_empty() {
+            return Err(crate::Error::from_hresult(
+                crate::error::E_INVALID_PARAMETER,
+            ));
+        }
+        let name = encode_name(name)?;
+
         unsafe {
             let shared_data = Arc::new(SharedThreadData {
                 stop_callbacks: AtomicBool::new(false),
@@ -152,10 +163,6 @@ where
             });
 
             let mut log = {
-                if name.is_empty() {
-                    panic!()
-                }
-
                 let mut props: EventTraceLogFile = core::mem::zeroed();
                 props.props.Anonymous1.ProcessTraceMode = if is_file {
                     PROCESS_TRACE_MODE_EVENT_RECORD
@@ -165,19 +172,7 @@ where
                 props.props.BufferCallback = Some(Self::buffer_callback);
                 props.props.Anonymous2.EventRecordCallback = Some(Self::event_record_callback);
 
-                let name_utf16 = name.encode_utf16();
-
-                let mut i = 0;
-                for c in name_utf16 {
-                    props.name[i] = c;
-                    i += 1;
-
-                    if i >= 1024 {
-                        panic!();
-                    }
-                }
-
-                props.name[i] = 0; // nul-terminate
+                props.name = name;
 
                 // Cast through usize so tools can (potentially, in the future) track and understand
                 // that the pointer we get back in the callback matches the exposed provenance.
@@ -243,12 +238,16 @@ where
 
     /// Starts a thread that runs ProcessTrace, calling the processor for each event on that thread.
     ///
-    /// The returned [`ProcessTraceThread`] stops the trace when dropped.
+    /// The returned [`ProcessTraceThread`] stops the trace when dropped. Fails if the thread can't be
+    /// created.
     pub fn process_trace(mut self) -> Result<ProcessTraceThread, crate::Error> {
         let Some(callback_data) = self.callback_data.take() else {
             return Err(crate::Error::from_hresult(crate::error::E_UNEXPECTED));
         };
-        let thread = spawn_process_trace_thread(callback_data);
+        let thread = spawn_process_trace_thread(callback_data).inspect_err(|_| {
+            // Neither the thread nor `Drop` will close the trace, now that `callback_data` is gone.
+            self.shared_data.close_trace();
+        })?;
 
         Ok(ProcessTraceThread {
             thread: Some(thread),
@@ -272,7 +271,7 @@ where
 
 fn spawn_process_trace_thread<C>(
     callback_data: Arc<CallbackThreadData<C>>,
-) -> JoinHandle<Result<(), crate::Error>>
+) -> Result<JoinHandle<Result<(), crate::Error>>, crate::Error>
 where
     C: EventProcessor + 'static,
 {
@@ -281,14 +280,21 @@ where
     let handles = [PROCESSTRACE_HANDLE {
         Value: shared_data.session_handle.load(Ordering::Acquire),
     }];
-    unsafe {
-        std::thread::spawn(move || {
-            let err = ProcessTrace(
-                handles.as_ptr(),
-                handles.len() as u32,
-                core::ptr::null(),
-                core::ptr::null(),
-            );
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut err = unsafe {
+                ProcessTrace(
+                    handles.as_ptr(),
+                    handles.len() as u32,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                )
+            };
+            // A real-time trace can be stopped before ProcessTrace has started, which then finds the
+            // handle already closed. That isn't an error: stopping it later returns ERROR_SUCCESS.
+            if err == ERROR_INVALID_HANDLE && shared_data.is_closed() {
+                err = ERROR_SUCCESS;
+            }
 
             // For log files, CloseTrace must be called only after ProcessTrace returns. For
             // real-time sessions this is idempotent and ensures the handle is closed even if the
@@ -308,7 +314,10 @@ where
                 Ok(())
             }
         })
-    }
+        .map_err(|err| match err.raw_os_error() {
+            Some(code) => crate::Error::from_win32(code as u32),
+            None => crate::Error::from_hresult(crate::error::E_UNEXPECTED),
+        })
 }
 
 pub struct ProcessTraceThread {
@@ -406,6 +415,10 @@ pub trait EventProcessor: Send + Sync {
     ///
     /// `evt` is only valid for the duration of the call. An implementation that hands it to
     /// another thread must block until that thread has released it.
+    ///
+    /// Returning an error stops the trace. Don't panic: ETW calls this from C, which a panic can't
+    /// unwind through, so a panic aborts the process. Use [`std::panic::catch_unwind`] around code
+    /// that might.
     fn on_event_raw(&self, evt: &EVENT_RECORD) -> Result<(), crate::Error>;
 
     /// Called once on the ProcessTrace thread after ProcessTrace returns, with its result.

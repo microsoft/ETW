@@ -5,33 +5,18 @@ use core::mem::ManuallyDrop;
 use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Diagnostics::Etw::*};
 use windows_sys::core::PCWSTR;
 
+use crate::name::{NAME_LEN, encode_name};
+
 /// Gets a handle to an already-running ETW session by name.
 ///
 /// The returned handle **stops the session when dropped**; call
 /// [`ControlTraceHandle::manual_stop`] to leave it running.
 ///
-/// # Panics
-///
-/// Panics if `session_name` is 1024 or more UTF-16 code units long.
+/// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or is
+/// 1024 or more UTF-16 code units long.
 pub fn get_existing_session(session_name: &str) -> Result<ControlTraceHandle, crate::Error> {
-    let mut wsz_session_name: [u16; 1024] = [0; 1024];
-    if !session_name.is_empty() {
-        let name_utf16 = session_name.encode_utf16();
-
-        let mut i = 0;
-        for c in name_utf16 {
-            wsz_session_name[i] = c;
-            i += 1;
-
-            if i >= 1024 {
-                panic!();
-            }
-        }
-
-        wsz_session_name[i] = 0; // nul-terminate
-    }
-
-    wsz_get_existing_session(wsz_session_name.as_ptr())
+    let session_name = encode_name(session_name)?;
+    wsz_get_existing_session(session_name.as_ptr())
 }
 
 fn wsz_get_existing_session(wsz_session_name: PCWSTR) -> Result<ControlTraceHandle, crate::Error> {
@@ -56,8 +41,8 @@ fn wsz_get_existing_session(wsz_session_name: PCWSTR) -> Result<ControlTraceHand
 #[repr(C)]
 struct EventTraceProperties {
     props: EVENT_TRACE_PROPERTIES,
-    session_name: [u16; 1024],
-    file_name: [u16; 1024],
+    session_name: [u16; NAME_LEN],
+    file_name: [u16; NAME_LEN],
 }
 
 impl EventTraceProperties {
@@ -77,62 +62,6 @@ impl EventTraceProperties {
 
             props
         }
-    }
-
-    /// Copies `session_name` into the inline logger name buffer, nul-terminated.
-    /// An empty name leaves the properties unchanged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `session_name` is 1024 or more UTF-16 code units long.
-    pub fn set_session_name(&mut self, session_name: &str) -> &mut Self {
-        if !session_name.is_empty() {
-            let name_utf16 = session_name.encode_utf16();
-
-            let mut i = 0;
-            for c in name_utf16 {
-                self.session_name[i] = c;
-                i += 1;
-
-                if i >= 1024 {
-                    panic!();
-                }
-            }
-
-            self.session_name[i] = 0; // nul-terminate
-
-            self.props.LoggerNameOffset = Self::SESSION_NAME_OFFSET;
-        }
-
-        self
-    }
-
-    /// Copies `file_name` into the inline log file name buffer, nul-terminated.
-    /// An empty name leaves the properties unchanged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `file_name` is 1024 or more UTF-16 code units long.
-    pub fn set_file_name(&mut self, file_name: &str) -> &mut Self {
-        if !file_name.is_empty() {
-            let name_utf16 = file_name.encode_utf16();
-
-            let mut i = 0;
-            for c in name_utf16 {
-                self.file_name[i] = c;
-                i += 1;
-
-                if i >= 1024 {
-                    panic!();
-                }
-            }
-
-            self.file_name[i] = 0; // nul-terminate
-
-            self.props.LogFileNameOffset = Self::FILE_NAME_OFFSET;
-        }
-
-        self
     }
 }
 
@@ -283,6 +212,9 @@ where
     /// If `recreate_existing_session` is true, any running session with the same name is
     /// stopped first; otherwise starting fails if the name is already in use.
     ///
+    /// Fails with `ERROR_INVALID_PARAMETER` if the session or file name contains a nul character or
+    /// is 1024 or more UTF-16 code units long.
+    ///
     /// The returned handle **stops the session when dropped**; call
     /// [`ControlTraceHandle::manual_stop`] to leave it running.
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwSessionBuilder"))]
@@ -296,7 +228,7 @@ where
 
         let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
         let mut properties = EventTraceProperties::empty_for_query();
-        properties.set_session_name(&self.session_name);
+        properties.session_name = encode_name(&self.session_name)?;
 
         let mut log_file_mode;
 
@@ -324,7 +256,7 @@ where
                 log_file_mode |= EVENT_TRACE_USE_KBYTES_FOR_SIZE;
             }
 
-            properties.set_file_name(&self.file_name);
+            properties.file_name = encode_name(&self.file_name)?;
 
             if self.realtime {
                 log_file_mode |= EVENT_TRACE_REAL_TIME_MODE;
@@ -437,7 +369,7 @@ mod tests {
 
     fn query_log_file_mode(session_name: &str) -> Result<u32, crate::Error> {
         let mut properties = EventTraceProperties::empty_for_query();
-        properties.set_session_name(session_name);
+        properties.session_name = encode_name(session_name)?;
         let err = unsafe {
             ControlTraceW(
                 CONTROLTRACE_HANDLE { Value: 0 },

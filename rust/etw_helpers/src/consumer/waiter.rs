@@ -25,9 +25,7 @@ use crate::consumer::event_waiter::sealed::{NextAsync, WaitAsync};
 use crate::consumer::event_waiter::{
     EventOrTimeout, OwnedIter, WithTimeout, call_or_cancel, untimed_event,
 };
-#[cfg(feature = "futures")]
-use crate::consumer::lock::Guard;
-use crate::consumer::lock::Lock;
+use crate::consumer::lock::{Guard, Lock};
 use crate::consumer::processtrace::*;
 use crate::error::*;
 
@@ -189,7 +187,7 @@ impl WaitState for LentState {
     }
 }
 
-// Processor of an `EtwEventWaiter`: lends each event and blocks until it is released.
+// Processor of an `EtwEventWaiterBorrowed`: lends each event and blocks until it is released.
 struct LentProcessor {
     shared: Arc<Lock<LentState>>,
 }
@@ -248,15 +246,24 @@ enum Received<T> {
 }
 
 /// Receives ETW events from a trace, lending each one straight from the ETW buffer, with no
-/// copies. ETW waits until you move on to the next event. Start the trace with
+/// copies. ETW waits until you move on to the next event. Create one with
+/// [`EtwEventWaiter::new_borrowed_events`], and start the trace with
 /// [`EventConsumer::from_file`](crate::consumer::EventConsumer::from_file) or
 /// [`from_session`](crate::consumer::EventConsumer::from_session).
+///
+/// Prefer [`EtwEventWaiter`] unless you need one of these:
+///
+/// - The original `EVENT_RECORD`, for APIs such as `TdhGetEventInformation`: only borrowed events
+///   return it from [`EventRecord::as_raw`].
+/// - Less memory: no events are queued, which matters if they're large and handled slowly.
+/// - Speed with large events (tens of kilobytes). For smaller ones, handing each event over between
+///   threads costs more than copying it.
 ///
 /// ```no_run
 /// use etw_helpers::consumer::prelude::*;
 /// use etw_helpers::consumer::EtwEventWaiter;
 ///
-/// let mut waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new())?;
+/// let mut waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new_borrowed_events())?;
 /// while let Some(evt) = waiter.next() {
 ///     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 /// }
@@ -266,21 +273,20 @@ enum Received<T> {
 /// Implements [`EventIterator`](crate::consumer::EventIterator) and
 /// [`EventWaiter`](crate::consumer::EventWaiter), and with the `futures` feature also
 /// [`EventIteratorAsync`](crate::consumer::EventIteratorAsync) and
-/// [`EventWaiterAsync`](crate::consumer::EventWaiterAsync). To let ProcessTrace run ahead of a
-/// slow consumer, use [`new_owned_events`](Self::new_owned_events).
+/// [`EventWaiterAsync`](crate::consumer::EventWaiterAsync).
 ///
 /// Events borrow the waiter mutably, and the ETW callback thread stays blocked until that borrow
 /// ends. Holding an event across the next call to `next()` is a compile error:
 ///
 /// ```compile_fail
-/// # use etw_helpers::consumer::{EtwEventWaiter, EventIterator};
-/// # fn f(waiter: &mut EtwEventWaiter) {
+/// # use etw_helpers::consumer::{EtwEventWaiterBorrowed, EventIterator};
+/// # fn f(waiter: &mut EtwEventWaiterBorrowed) {
 /// let first = waiter.next();
 /// let second = waiter.next(); // error[E0499]: cannot borrow `*waiter` as mutable more than once
 /// drop(first);
 /// # }
 /// ```
-pub struct EtwEventWaiter {
+pub struct EtwEventWaiterBorrowed {
     shared: Arc<Lock<LentState>>,
     // True while a lent event returned by `next()` / `next_async()` has not yet been released;
     // lets `wait()` / `wait_async()` skip locking when nothing is lent.
@@ -289,8 +295,9 @@ pub struct EtwEventWaiter {
     processor: Option<LentProcessor>,
 }
 
-impl Default for EtwEventWaiter {
-    fn default() -> Self {
+impl EtwEventWaiterBorrowed {
+    // See `EtwEventWaiter::new_borrowed_events`.
+    pub(crate) fn new() -> Self {
         let shared = Arc::new(Lock::new(LentState {
             slot: Slot::Empty,
             #[cfg(feature = "futures")]
@@ -298,51 +305,10 @@ impl Default for EtwEventWaiter {
             finished: false,
             cancelled: false,
         }));
-        EtwEventWaiter {
+        EtwEventWaiterBorrowed {
             shared: shared.clone(),
             lent: false,
             processor: Some(LentProcessor { shared }),
-        }
-    }
-}
-
-impl EtwEventWaiter {
-    /// Creates a waiter that lends each event.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a waiter that queues copies of up to `event_buffer_count` events. With 0, each
-    /// event is handed over directly, but the ETW callback still doesn't wait for it to be
-    /// handled.
-    pub fn new_owned_events(event_buffer_count: usize) -> EtwEventWaiterOwned {
-        EtwEventWaiterOwned::new(event_buffer_count)
-    }
-
-    /// Like [`new`](Self::new), but the waiter gives up waiting for an event after `timeout`,
-    /// returning [`EventOrTimeout::Timeout`].
-    pub fn new_with_timeout(timeout: Duration) -> WithTimeout<Self> {
-        WithTimeout::new(Self::new(), timeout)
-    }
-
-    /// Like [`new_owned_events`](Self::new_owned_events), but the waiter gives up waiting for an
-    /// event after `timeout`, returning [`EventOrTimeout::Timeout`].
-    pub fn new_owned_events_with_timeout(
-        event_buffer_count: usize,
-        timeout: Duration,
-    ) -> WithTimeout<EtwEventWaiterOwned> {
-        WithTimeout::new(Self::new_owned_events(event_buffer_count), timeout)
-    }
-
-    #[cfg(feature = "futures")]
-    fn release_current(&mut self) {
-        if self.lent {
-            self.lent = false;
-            let mut state = self.shared.lock();
-            if let Slot::Lent = state.slot {
-                state.slot = Slot::Released(S_OK);
-                state.unlock_and_notify_one();
-            }
         }
     }
 
@@ -351,13 +317,7 @@ impl EtwEventWaiter {
     // any event still in the slot and waits for ProcessTrace to finish.
     fn receive(&mut self, timeout: Option<Duration>) -> Received<*const EVENT_RECORD> {
         let mut state = self.shared.lock();
-        if self.lent {
-            self.lent = false;
-            if let Slot::Lent = state.slot {
-                state.slot = Slot::Released(S_OK);
-                state.notify_one();
-            }
-        }
+        release_lent(&mut self.lent, &mut state);
         loop {
             state.wait_while(timeout, |s| {
                 !matches!(s.slot, Slot::Ready(_)) && !s.finished
@@ -377,22 +337,27 @@ impl EtwEventWaiter {
         }
     }
 
-    // Async version of `receive`. Dropping the future before it completes is cancel-safe: the
+    // Async version of `receive`, which also releases any previously lent event under its first lock
+    // acquisition. Dropping the future before it completes is cancel-safe: the
     // slot only transitions to `Lent` on the poll that returns `Ready(Event(_))`.
     #[cfg(feature = "futures")]
     async fn receive_async(&mut self, timeout: Option<Duration>) -> Received<EventPtr> {
-        receive_async_with(&self.shared, timeout, |state| match state.slot {
-            Slot::Ready(_) if state.cancelled => {
-                state.slot = Slot::Released(E_CANCELLED);
-                state.notify_one();
-                None
+        let lent = &mut self.lent;
+        receive_async_with(&self.shared, timeout, |state| {
+            release_lent(lent, state);
+            match state.slot {
+                Slot::Ready(_) if state.cancelled => {
+                    state.slot = Slot::Released(E_CANCELLED);
+                    state.notify_one();
+                    None
+                }
+                Slot::Ready(evt) => {
+                    state.slot = Slot::Lent;
+                    Some(Received::Event(EventPtr(evt)))
+                }
+                _ if state.finished => Some(Received::Finished),
+                _ => None,
             }
-            Slot::Ready(evt) => {
-                state.slot = Slot::Lent;
-                Some(Received::Event(EventPtr(evt)))
-            }
-            _ if state.finished => Some(Received::Finished),
-            _ => None,
         })
         .await
     }
@@ -466,14 +431,14 @@ impl EtwEventWaiter {
     }
 }
 
-impl Drop for EtwEventWaiter {
+impl Drop for EtwEventWaiterBorrowed {
     fn drop(&mut self) {
         // Releases a callback blocked on a lent event, which then stops the trace.
         self.cancel();
     }
 }
 
-impl Connect for EtwEventWaiter {
+impl Connect for EtwEventWaiterBorrowed {
     fn take_processor(&mut self, _: SealedToken) -> impl EventProcessor + 'static + use<> {
         self.processor
             .take()
@@ -481,12 +446,15 @@ impl Connect for EtwEventWaiter {
     }
 
     fn cancel(&mut self, _: SealedToken) {
-        EtwEventWaiter::cancel(self);
+        EtwEventWaiterBorrowed::cancel(self);
     }
 }
 
-impl Next for EtwEventWaiter {
-    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwEventWaiter"))]
+impl Next for EtwEventWaiterBorrowed {
+    #[cfg_attr(
+        feature = "hotpath",
+        hotpath::measure(impl_type = "EtwEventWaiterBorrowed")
+    )]
     fn next_timeout(&mut self, timeout: Option<Duration>) -> Option<EventOrTimeout<'_>> {
         // Requiring `&mut self` guarantees any previously returned event is no longer referenced;
         // `receive` releases it under the same initial lock acquisition.
@@ -497,17 +465,17 @@ impl Next for EtwEventWaiter {
 }
 
 #[cfg(feature = "futures")]
-impl NextAsync for EtwEventWaiter {
+impl NextAsync for EtwEventWaiterBorrowed {
     #[cfg_attr(
         feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiter", future = true)
+        hotpath::measure(impl_type = "EtwEventWaiterBorrowed", future = true)
     )]
     async fn next_timeout_async(
         &mut self,
         timeout: Option<Duration>,
     ) -> Option<EventOrTimeout<'_>> {
-        // Requiring `&mut self` guarantees any previously returned event is no longer referenced.
-        self.release_current();
+        // Requiring `&mut self` guarantees any previously returned event is no longer referenced;
+        // `receive_async` releases it.
         let received = match self.receive_async(timeout).await {
             Received::Event(evt) => Received::Event(evt.0),
             Received::Timeout => Received::Timeout,
@@ -518,8 +486,11 @@ impl NextAsync for EtwEventWaiter {
     }
 }
 
-impl Wait for EtwEventWaiter {
-    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwEventWaiter"))]
+impl Wait for EtwEventWaiterBorrowed {
+    #[cfg_attr(
+        feature = "hotpath",
+        hotpath::measure(impl_type = "EtwEventWaiterBorrowed")
+    )]
     fn wait<F>(&mut self, timeout: Option<Duration>, f: F) -> Result<(), crate::Error>
     where
         F: FnOnce(EventOrTimeout<'_>) -> bool,
@@ -531,16 +502,15 @@ impl Wait for EtwEventWaiter {
 }
 
 #[cfg(feature = "futures")]
-impl WaitAsync for EtwEventWaiter {
+impl WaitAsync for EtwEventWaiterBorrowed {
     #[cfg_attr(
         feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiter", future = true)
+        hotpath::measure(impl_type = "EtwEventWaiterBorrowed", future = true)
     )]
     async fn wait_async<F>(&mut self, timeout: Option<Duration>, f: F) -> Result<(), crate::Error>
     where
         F: FnOnce(EventOrTimeout<'_>) -> bool,
     {
-        self.release_current();
         let received = match self.receive_async(timeout).await {
             Received::Event(evt) => Received::Event(evt.0),
             Received::Timeout => Received::Timeout,
@@ -548,6 +518,14 @@ impl WaitAsync for EtwEventWaiter {
         };
         // SAFETY: `receive_async` transitions `slot` to `Lent` before returning `Received::Event`.
         unsafe { self.finish_wait(received, f) }
+    }
+}
+
+// Lets the ETW callback return from the event last returned by `next()` / `next_async()`, if any.
+fn release_lent(lent: &mut bool, state: &mut Guard<'_, LentState>) {
+    if core::mem::take(lent) && matches!(state.slot, Slot::Lent) {
+        state.slot = Slot::Released(S_OK);
+        state.notify_one();
     }
 }
 
@@ -577,6 +555,16 @@ struct OwnedState {
     cancelled: bool,
 }
 
+impl OwnedState {
+    // Moves every queued event into `batch`, which must be empty, and returns the first. Swapping
+    // the two reuses their allocations.
+    fn take_batch(&mut self, batch: &mut VecDeque<EventRecordOwned>) -> Option<EventRecordOwned> {
+        debug_assert!(batch.is_empty());
+        core::mem::swap(&mut self.queue, batch);
+        batch.pop_front()
+    }
+}
+
 impl WaitState for OwnedState {
     fn mark_finished(&mut self) {
         self.finished = true;
@@ -588,7 +576,7 @@ impl WaitState for OwnedState {
     }
 }
 
-// Processor of an `EtwEventWaiterOwned`: copies each event into a bounded queue.
+// Processor of an `EtwEventWaiter`: copies each event into a bounded queue.
 struct OwnedProcessor {
     shared: Arc<Lock<OwnedState>>,
 }
@@ -646,26 +634,44 @@ impl Drop for OwnedProcessor {
 }
 
 /// Receives copies of ETW events from a trace. The ETW callback copies each event into a queue,
-/// so ProcessTrace only waits while the queue is full. Create one with
-/// [`EtwEventWaiter::new_owned_events`], and start the trace with
+/// so ProcessTrace only waits while the queue is full. Start the trace with
 /// [`EventConsumer::from_file`](crate::consumer::EventConsumer::from_file) or
 /// [`from_session`](crate::consumer::EventConsumer::from_session).
+///
+/// ```no_run
+/// use etw_helpers::consumer::prelude::*;
+/// use etw_helpers::consumer::EtwEventWaiter;
+///
+/// let mut waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new(1024))?;
+/// while let Some(evt) = waiter.next() {
+///     println!("event {}", evt.get_event_header().EventDescriptor.Id);
+/// }
+/// # Ok::<(), etw_helpers::Error>(())
+/// ```
+///
+/// To borrow events from the ETW buffer instead of copying them, opt in with
+/// [`new_borrowed_events`](Self::new_borrowed_events).
 ///
 /// Events are always owned (`evt.is_owned()`). Events queued before ProcessTrace completes are
 /// still returned afterwards. Returning `false` from a `wait_for_single_event*` closure (or panicking
 /// in it) stops the trace and discards any events still queued. Iterating the waiter by value
 /// ([`IntoIterator`]) yields its events as an ordinary [`Iterator`]; with the `futures` feature,
 /// [`IntoEventStream`](crate::consumer::IntoEventStream) yields them as a `futures_core::Stream`.
-pub struct EtwEventWaiterOwned {
+pub struct EtwEventWaiter {
     shared: Arc<Lock<OwnedState>>,
+    // Events already taken from the queue, to return before taking any more. Taking the whole queue
+    // at once saves locking, and waking a callback blocked on a full queue, for every event.
+    batch: VecDeque<EventRecordOwned>,
     // Until the trace starts.
     processor: Option<OwnedProcessor>,
 }
 
-impl EtwEventWaiterOwned {
-    /// Creates a waiter that queues up to `event_buffer_count` events. With 0, each event is
-    /// handed over directly, but the ETW callback still doesn't wait for it to be handled.
-    pub(crate) fn new(event_buffer_count: usize) -> Self {
+impl EtwEventWaiter {
+    /// Creates a waiter that queues copies of up to `event_buffer_count` events. The waiter takes
+    /// all the queued events at once, so up to `event_buffer_count` more can be queued while it
+    /// returns those. With 0, each event is handed over directly, but the ETW callback still doesn't
+    /// wait for it to be handled.
+    pub fn new(event_buffer_count: usize) -> Self {
         let shared = Arc::new(Lock::new(OwnedState {
             queue: VecDeque::with_capacity(event_buffer_count.max(1)),
             capacity: event_buffer_count,
@@ -674,18 +680,43 @@ impl EtwEventWaiterOwned {
             finished: false,
             cancelled: false,
         }));
-        EtwEventWaiterOwned {
+        EtwEventWaiter {
             shared: shared.clone(),
+            batch: VecDeque::with_capacity(event_buffer_count.max(1)),
             processor: Some(OwnedProcessor { shared }),
         }
     }
 
+    /// Like [`new`](Self::new), but the waiter gives up waiting for an event after `timeout`,
+    /// returning [`EventOrTimeout::Timeout`].
+    pub fn new_with_timeout(event_buffer_count: usize, timeout: Duration) -> WithTimeout<Self> {
+        WithTimeout::new(Self::new(event_buffer_count), timeout)
+    }
+
+    /// Creates a waiter that lends each event straight from the ETW buffer instead of copying it,
+    /// blocking ETW until you move on to the next event. See [`EtwEventWaiterBorrowed`] for when
+    /// that's worthwhile.
+    pub fn new_borrowed_events() -> EtwEventWaiterBorrowed {
+        EtwEventWaiterBorrowed::new()
+    }
+
+    /// Like [`new_borrowed_events`](Self::new_borrowed_events), but the waiter gives up waiting for
+    /// an event after `timeout`, returning [`EventOrTimeout::Timeout`].
+    pub fn new_borrowed_events_with_timeout(
+        timeout: Duration,
+    ) -> WithTimeout<EtwEventWaiterBorrowed> {
+        WithTimeout::new(Self::new_borrowed_events(), timeout)
+    }
+
     // Waits for the next queued event, until ProcessTrace has completed or `timeout` elapses.
     fn receive(&mut self, timeout: Option<Duration>) -> Received<EventRecordOwned> {
+        if let Some(evt) = self.batch.pop_front() {
+            return Received::Event(evt);
+        }
         let mut state = self.shared.lock();
         state.wait_while(timeout, |s| s.queue.is_empty() && !s.finished);
         // Events queued before ProcessTrace completed are still delivered, unless cancelled.
-        if let Some(evt) = state.queue.pop_front() {
+        if let Some(evt) = state.take_batch(&mut self.batch) {
             state.unlock_and_notify_one(); // There is room in the queue again
             return Received::Event(evt);
         }
@@ -698,8 +729,12 @@ impl EtwEventWaiterOwned {
 
     #[cfg(feature = "futures")]
     async fn receive_async(&mut self, timeout: Option<Duration>) -> Received<EventRecordOwned> {
+        if let Some(evt) = self.batch.pop_front() {
+            return Received::Event(evt);
+        }
+        let batch = &mut self.batch;
         receive_async_with(&self.shared, timeout, |state| {
-            if let Some(evt) = state.queue.pop_front() {
+            if let Some(evt) = state.take_batch(batch) {
                 state.notify_one();
                 Some(Received::Event(evt))
             } else if state.finished {
@@ -733,8 +768,11 @@ impl EtwEventWaiterOwned {
 
     #[cfg(feature = "futures")]
     fn poll_next_owned(&mut self, cx: &mut Context<'_>) -> Poll<Option<EventRecord<'static>>> {
+        if let Some(evt) = self.batch.pop_front() {
+            return Poll::Ready(Some(EventRecord::from_owned(evt)));
+        }
         let mut state = self.shared.lock();
-        if let Some(evt) = state.queue.pop_front() {
+        if let Some(evt) = state.take_batch(&mut self.batch) {
             let stale_waker = state.waker.take();
             state.unlock_and_notify_one();
             drop(stale_waker);
@@ -761,6 +799,7 @@ impl EtwEventWaiterOwned {
     // Stops queueing events, which fails the callback's pending or next event and so stops the
     // trace. Events still queued are discarded.
     fn cancel(&mut self) {
+        self.batch.clear();
         let mut state = self.shared.lock();
         state.cancelled = true;
         state.queue.clear();
@@ -783,18 +822,19 @@ impl EtwEventWaiterOwned {
         #[cfg(feature = "futures")]
         let stale_waker = state.waker.take();
         state.unlock_and_notify_all();
+        self.batch.clear();
         #[cfg(feature = "futures")]
         drop(stale_waker);
     }
 }
 
-impl Drop for EtwEventWaiterOwned {
+impl Drop for EtwEventWaiter {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
-impl Connect for EtwEventWaiterOwned {
+impl Connect for EtwEventWaiter {
     fn take_processor(&mut self, _: SealedToken) -> impl EventProcessor + 'static + use<> {
         self.processor
             .take()
@@ -806,21 +846,18 @@ impl Connect for EtwEventWaiterOwned {
     }
 }
 
-impl Next for EtwEventWaiterOwned {
-    #[cfg_attr(
-        feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiterOwned")
-    )]
+impl Next for EtwEventWaiter {
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwEventWaiter"))]
     fn next_timeout(&mut self, timeout: Option<Duration>) -> Option<EventOrTimeout<'_>> {
         self.next_owned(timeout)
     }
 }
 
 #[cfg(feature = "futures")]
-impl NextAsync for EtwEventWaiterOwned {
+impl NextAsync for EtwEventWaiter {
     #[cfg_attr(
         feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiterOwned", future = true)
+        hotpath::measure(impl_type = "EtwEventWaiter", future = true)
     )]
     async fn next_timeout_async(
         &mut self,
@@ -830,11 +867,8 @@ impl NextAsync for EtwEventWaiterOwned {
     }
 }
 
-impl Wait for EtwEventWaiterOwned {
-    #[cfg_attr(
-        feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiterOwned")
-    )]
+impl Wait for EtwEventWaiter {
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwEventWaiter"))]
     fn wait<F>(&mut self, timeout: Option<Duration>, f: F) -> Result<(), crate::Error>
     where
         F: FnOnce(EventOrTimeout<'_>) -> bool,
@@ -850,10 +884,10 @@ impl Wait for EtwEventWaiterOwned {
 }
 
 #[cfg(feature = "futures")]
-impl WaitAsync for EtwEventWaiterOwned {
+impl WaitAsync for EtwEventWaiter {
     #[cfg_attr(
         feature = "hotpath",
-        hotpath::measure(impl_type = "EtwEventWaiterOwned", future = true)
+        hotpath::measure(impl_type = "EtwEventWaiter", future = true)
     )]
     async fn wait_async<F>(&mut self, timeout: Option<Duration>, f: F) -> Result<(), crate::Error>
     where
@@ -869,7 +903,7 @@ impl WaitAsync for EtwEventWaiterOwned {
     }
 }
 
-impl IntoIterator for EtwEventWaiterOwned {
+impl IntoIterator for EtwEventWaiter {
     type Item = EventRecord<'static>;
     type IntoIter = OwnedIter<Self>;
 
@@ -878,7 +912,7 @@ impl IntoIterator for EtwEventWaiterOwned {
     }
 }
 
-impl Iterator for OwnedIter<EtwEventWaiterOwned> {
+impl Iterator for OwnedIter<EtwEventWaiter> {
     type Item = EventRecord<'static>;
 
     fn next(&mut self) -> Option<EventRecord<'static>> {
@@ -886,7 +920,7 @@ impl Iterator for OwnedIter<EtwEventWaiterOwned> {
     }
 }
 
-impl IntoIterator for WithTimeout<EtwEventWaiterOwned> {
+impl IntoIterator for WithTimeout<EtwEventWaiter> {
     type Item = EventOrTimeout<'static>;
     type IntoIter = OwnedIter<Self>;
 
@@ -895,7 +929,7 @@ impl IntoIterator for WithTimeout<EtwEventWaiterOwned> {
     }
 }
 
-impl Iterator for OwnedIter<WithTimeout<EtwEventWaiterOwned>> {
+impl Iterator for OwnedIter<WithTimeout<EtwEventWaiter>> {
     type Item = EventOrTimeout<'static>;
 
     fn next(&mut self) -> Option<EventOrTimeout<'static>> {
@@ -904,7 +938,7 @@ impl Iterator for OwnedIter<WithTimeout<EtwEventWaiterOwned>> {
 }
 
 #[cfg(feature = "futures")]
-struct OwnedStream(EtwEventWaiterOwned);
+struct OwnedStream(EtwEventWaiter);
 
 #[cfg(feature = "futures")]
 impl futures_core::Stream for OwnedStream {
@@ -916,7 +950,7 @@ impl futures_core::Stream for OwnedStream {
 }
 
 #[cfg(feature = "futures")]
-impl IntoEventStream for EtwEventWaiterOwned {
+impl IntoEventStream for EtwEventWaiter {
     type Item = EventRecord<'static>;
 
     fn into_stream(self) -> impl futures_core::Stream<Item = EventRecord<'static>> {
@@ -926,9 +960,48 @@ impl IntoEventStream for EtwEventWaiterOwned {
 
 #[cfg(feature = "futures")]
 struct TimedOwnedStream {
-    consumer: EtwEventWaiterOwned,
+    consumer: EtwEventWaiter,
     timeout: Duration,
+    // When the current wait times out; `None` between waits.
+    deadline: Option<std::time::Instant>,
+    // Creating, resetting or dropping a `Delay` wakes futures-timer's helper thread, so this is left
+    // running when an event arrives and only reset once it fires. It never fires after `deadline`,
+    // since every wait has the same timeout.
     delay: Option<futures_timer::Delay>,
+}
+
+#[cfg(feature = "futures")]
+impl TimedOwnedStream {
+    fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.timeout.is_zero() {
+            return Poll::Ready(());
+        }
+        let mut now = std::time::Instant::now();
+        let deadline = match self.deadline {
+            Some(deadline) => deadline,
+            None => {
+                // A timeout too large to represent never expires.
+                let Some(deadline) = now.checked_add(self.timeout) else {
+                    return Poll::Pending;
+                };
+                *self.deadline.insert(deadline)
+            }
+        };
+        while now < deadline {
+            let delay = self
+                .delay
+                .get_or_insert_with(|| futures_timer::Delay::new(deadline - now));
+            if Pin::new(&mut *delay).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // It may have been set for an earlier wait.
+            now = std::time::Instant::now();
+            if now < deadline {
+                delay.reset(deadline - now);
+            }
+        }
+        Poll::Ready(())
+    }
 }
 
 #[cfg(feature = "futures")]
@@ -937,56 +1010,34 @@ impl futures_core::Stream for TimedOwnedStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.consumer.poll_next_owned(cx) {
-            Poll::Ready(Some(evt)) => {
-                this.delay = None;
-                return Poll::Ready(Some(EventOrTimeout::Event(evt)));
-            }
+        let item = match this.consumer.poll_next_owned(cx) {
+            Poll::Ready(Some(evt)) => Some(EventOrTimeout::Event(evt)),
             Poll::Ready(None) => {
                 this.delay = None;
-                return Poll::Ready(None);
+                None
             }
-            Poll::Pending => {}
-        }
-
-        if let Some(delay) = &mut this.delay {
-            if Pin::new(delay).poll(cx).is_ready() {
-                this.delay = None;
+            Poll::Pending => {
+                if this.poll_timeout(cx).is_pending() {
+                    return Poll::Pending;
+                }
                 this.consumer.clear_waker();
-                return Poll::Ready(Some(EventOrTimeout::Timeout));
+                Some(EventOrTimeout::Timeout)
             }
-            return Poll::Pending;
-        }
-        if this.timeout.is_zero() {
-            this.consumer.clear_waker();
-            return Poll::Ready(Some(EventOrTimeout::Timeout));
-        }
-        if std::time::Instant::now()
-            .checked_add(this.timeout)
-            .is_none()
-        {
-            return Poll::Pending;
-        }
-        let delay = this.delay.insert(futures_timer::Delay::new(this.timeout));
-        match Pin::new(delay).poll(cx) {
-            Poll::Ready(()) => {
-                this.delay = None;
-                this.consumer.clear_waker();
-                Poll::Ready(Some(EventOrTimeout::Timeout))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        };
+        this.deadline = None;
+        Poll::Ready(item)
     }
 }
 
 #[cfg(feature = "futures")]
-impl IntoEventStream for WithTimeout<EtwEventWaiterOwned> {
+impl IntoEventStream for WithTimeout<EtwEventWaiter> {
     type Item = EventOrTimeout<'static>;
 
     fn into_stream(self) -> impl futures_core::Stream<Item = EventOrTimeout<'static>> {
         TimedOwnedStream {
             consumer: self.consumer,
             timeout: self.timeout,
+            deadline: None,
             delay: None,
         }
     }
@@ -997,6 +1048,7 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
 
     use super::{EtwEventWaiter, Slot};
+    use crate::consumer::EventIterator;
     use crate::consumer::event_waiter::sealed::{Connect, SealedToken};
     use crate::consumer::processtrace::EventProcessor;
 
@@ -1004,7 +1056,7 @@ mod tests {
     // rather than letting it publish and block indefinitely.
     #[test]
     fn lent_cancel_before_publish_rejects_callback() {
-        let mut lent = EtwEventWaiter::new();
+        let mut lent = EtwEventWaiter::new_borrowed_events();
         let processor = lent.take_processor(SealedToken::new());
         lent.cancel();
 
@@ -1012,6 +1064,80 @@ mod tests {
         let err = processor.on_event_raw(&record).unwrap_err();
         assert_eq!(err.code(), crate::error::E_CANCELLED);
         assert!(matches!(lent.shared.lock().slot, Slot::Empty));
+    }
+
+    fn queue_events(processor: &impl EventProcessor, keywords: core::ops::Range<u64>) {
+        for keyword in keywords {
+            let mut record = EVENT_RECORD::default();
+            record.EventHeader.EventDescriptor.Keyword = keyword;
+            processor.on_event_raw(&record).unwrap();
+        }
+    }
+
+    fn drain(waiter: &mut EtwEventWaiter) -> Vec<u64> {
+        core::iter::from_fn(|| {
+            EventIterator::next(waiter).map(|e| e.get_event_header().EventDescriptor.Keyword)
+        })
+        .collect()
+    }
+
+    // Events the waiter has already taken from the queue come before ones queued since, and are kept
+    // or discarded along with them when the trace is stopped after or before completing.
+    #[test]
+    fn owned_batch_is_ordered_and_follows_stop() {
+        for stop_before_complete in [false, true] {
+            let mut owned = EtwEventWaiter::new(3);
+            let processor = owned.take_processor(SealedToken::new());
+            queue_events(&processor, 0..3);
+            assert!(EventIterator::next(&mut owned).is_some());
+            queue_events(&processor, 3..6);
+
+            if stop_before_complete {
+                Connect::cancel(&mut owned, SealedToken::new());
+                drop(processor);
+                assert!(drain(&mut owned).is_empty());
+            } else {
+                drop(processor);
+                Connect::cancel(&mut owned, SealedToken::new());
+                assert_eq!(drain(&mut owned), [1, 2, 3, 4, 5]);
+            }
+        }
+    }
+
+    // The stream's timer keeps running when an event arrives, but must not cut the next wait short.
+    #[cfg(feature = "futures")]
+    #[test]
+    fn timed_owned_stream_restarts_timeout_after_event() {
+        use core::pin::pin;
+        use core::task::{Context, Waker};
+        use core::time::Duration;
+
+        use futures::StreamExt;
+        use futures_core::Stream;
+
+        use crate::consumer::{EventOrTimeout, IntoEventStream};
+
+        const TIMEOUT: Duration = Duration::from_millis(200);
+
+        let mut waiter = EtwEventWaiter::new_with_timeout(4, TIMEOUT);
+        let processor = waiter.take_processor(SealedToken::new());
+        let mut stream = pin!(waiter.into_stream());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        std::thread::sleep(TIMEOUT / 2);
+        queue_events(&processor, 0..1);
+
+        futures::executor::block_on(async {
+            assert!(matches!(
+                stream.next().await,
+                Some(EventOrTimeout::Event(_))
+            ));
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                assert!(matches!(stream.next().await, Some(EventOrTimeout::Timeout)));
+                assert!(start.elapsed() >= TIMEOUT);
+            }
+        });
     }
 
     // A panicking `Waker` (including one whose panic payload panics on `Drop`) must neither unwind
@@ -1041,7 +1167,7 @@ mod tests {
         }
 
         // Lent: panicking waker with panicking payload Drop cancels cleanly and clears Slot::Ready.
-        let mut lent = EtwEventWaiter::new();
+        let mut lent = EtwEventWaiter::new_borrowed_events();
         let processor = lent.take_processor(SealedToken::new());
         let waker = Waker::from(Arc::new(PanickingWake));
         {
@@ -1055,7 +1181,7 @@ mod tests {
         assert!(matches!(lent.shared.lock().slot, Slot::Empty));
 
         // Lent: dropping a pending future clears the registered waker.
-        let mut lent2 = EtwEventWaiter::new();
+        let mut lent2 = EtwEventWaiter::new_borrowed_events();
         let shared2 = lent2.shared.clone();
         let waker_arc = Arc::new(PanickingWake);
         {
@@ -1069,7 +1195,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&waker_arc), 1);
 
         // Owned: panicking waker with panicking payload Drop does not unwind out of `on_event_raw`.
-        let mut owned = EtwEventWaiter::new_owned_events(4);
+        let mut owned = EtwEventWaiter::new(4);
         let owned_proc = owned.take_processor(SealedToken::new());
         let waker3 = Waker::from(Arc::new(PanickingWake));
         {
@@ -1104,7 +1230,7 @@ mod tests {
         }
 
         // Zero timeout: returns Timeout immediately without arming a timer or leaving a waker.
-        let waiter = EtwEventWaiter::new_owned_events_with_timeout(4, Duration::ZERO);
+        let waiter = EtwEventWaiter::new_with_timeout(4, Duration::ZERO);
         let shared = waiter.consumer.shared.clone();
         let mut stream = pin!(waiter.into_stream());
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
@@ -1121,7 +1247,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&waker_arc), 1);
 
         // Nonzero timeout: registers waker while pending, then clears it upon Timeout.
-        let waiter = EtwEventWaiter::new_owned_events_with_timeout(4, Duration::from_millis(20));
+        let waiter = EtwEventWaiter::new_with_timeout(4, Duration::from_millis(20));
         let shared = waiter.consumer.shared.clone();
         let mut stream = pin!(waiter.into_stream());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);

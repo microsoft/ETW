@@ -29,50 +29,10 @@ const SESSION_NAME: &str = "SampleSession";
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 fn main() -> Result<(), etw_helpers::Error> {
-    read_lent_events()?;
     read_owned_events()?;
+    read_borrowed_events()?;
     handle_events_with_a_closure()?;
     Ok(())
-}
-
-/// Lent events are read straight from ETW's buffers, without copying. A waiter created with
-/// `new_with_timeout` stops waiting after the timeout, so `next()` can't block forever on a
-/// session that receives no events.
-fn read_lent_events() -> Result<(), etw_helpers::Error> {
-    // Connect to the running session and start processing its events on a background thread.
-    // A real-time session has no end, so `next()` would normally block until another event
-    // arrives; with a timeout, it returns `EventOrTimeout::Timeout` after a second instead.
-    let mut waiter =
-        EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new_with_timeout(TIMEOUT))?;
-
-    let start = Instant::now();
-    let mut count = 0;
-    let mut stopping = false;
-    // `next()` returns `None` once the trace has stopped.
-    while let Some(evt) = waiter.next() {
-        match evt {
-            EventOrTimeout::Event(evt) => {
-                count += 1;
-                if count <= 3 {
-                    print_event("lent", &evt);
-                }
-            }
-            // No event arrived within the timeout. The session is still running, so we can do
-            // other work here and then wait again.
-            EventOrTimeout::Timeout => println!("No events in the last second"),
-        }
-
-        // Stop reading after 10 seconds. A real-time trace still delivers the events ETW has
-        // already buffered, so keep calling `next()` until it returns `None`.
-        if !stopping && start.elapsed() > Duration::from_secs(10) {
-            waiter.stop();
-            stopping = true;
-        }
-    }
-    println!("Read {count} lent events");
-
-    // Wait for the background thread to exit, and report any error that stopped it.
-    waiter.stop_and_wait()
 }
 
 /// Owned events are copied into a queue, so ETW can keep delivering events while you handle
@@ -80,9 +40,10 @@ fn read_lent_events() -> Result<(), etw_helpers::Error> {
 /// it yields `EventOrTimeout::Timeout` while the session is quiet.
 fn read_owned_events() -> Result<(), etw_helpers::Error> {
     // Queue copies of up to 1024 events, and give up waiting for each one after a second.
-    let consumer = EtwEventWaiter::new_owned_events_with_timeout(1024, TIMEOUT);
+    let consumer = EtwEventWaiter::new_with_timeout(1024, TIMEOUT);
     let trace = EventConsumer::from_session(SESSION_NAME, consumer)?;
 
+    let start = Instant::now();
     let mut count = 0;
     let mut quiet_seconds = 0;
     for evt in trace {
@@ -98,10 +59,13 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
             EventOrTimeout::Timeout => quiet_seconds += 1,
         }
 
-        // Stop once the session has been quiet for 5 seconds. Leaving the loop drops the
-        // iterator, which stops the trace.
+        // Stop after 10 seconds, or once the session has been quiet for 5. Leaving the loop drops
+        // the iterator, which stops the trace.
         if quiet_seconds == 5 {
             println!("No events for 5 seconds");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
             break;
         }
     }
@@ -110,12 +74,54 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
     Ok(())
 }
 
+/// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
+/// handle each one. For typical small events that's slower than copying them, so only opt in to it if
+/// you need the original `EVENT_RECORD` (`as_raw()`), or your events are large.
+fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
+    // Connect to the running session and start processing its events on a background thread.
+    // A real-time session has no end, so `next()` would normally block until another event
+    // arrives; with a timeout, it returns `EventOrTimeout::Timeout` after a second instead.
+    let mut waiter = EventConsumer::from_session(
+        SESSION_NAME,
+        EtwEventWaiter::new_borrowed_events_with_timeout(TIMEOUT),
+    )?;
+
+    let start = Instant::now();
+    let mut count = 0;
+    let mut stopping = false;
+    // `next()` returns `None` once the trace has stopped.
+    while let Some(evt) = waiter.next() {
+        match evt {
+            EventOrTimeout::Event(evt) => {
+                count += 1;
+                if count <= 3 {
+                    print_event("borrowed", &evt);
+                }
+            }
+            // No event arrived within the timeout. The session is still running, so we can do
+            // other work here and then wait again.
+            EventOrTimeout::Timeout => println!("No events in the last second"),
+        }
+
+        // Stop reading after 10 seconds. A real-time trace still delivers the events ETW has
+        // already buffered, so keep calling `next()` until it returns `None`.
+        if !stopping && start.elapsed() > Duration::from_secs(10) {
+            waiter.stop();
+            stopping = true;
+        }
+    }
+    println!("Read {count} borrowed events");
+
+    // Wait for the background thread to exit, and report any error that stopped it.
+    waiter.stop_and_wait()
+}
+
 /// Instead of `next()`, you can handle one event at a time with a closure. Passing a timeout to
 /// `wait_for_single_event_timeout` works with any waiter (and overrides the timeout of one created
 /// with `new_with_timeout`): the closure receives `EventOrTimeout::Timeout` if no event arrives in
 /// time, and returning `false` from it stops the trace.
 fn handle_events_with_a_closure() -> Result<(), etw_helpers::Error> {
-    let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new())?;
+    let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new(1024))?;
 
     let start = Instant::now();
     let mut count = 0;

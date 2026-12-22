@@ -5,8 +5,9 @@
 //! returned [`EventTrace`] with the consumer traits ([`EventIterator`], [`EventWaiter`], and their
 //! async versions). Import them all with the [`prelude`].
 //!
-//! The consumers are [`EtwEventWaiter`] (lends each event) and [`EtwEventWaiterOwned`] (queues
-//! copies of events). Both support blocking APIs and, with the `futures` feature, async APIs.
+//! The consumer to use by default is [`EtwEventWaiter`], which queues copies of events. To borrow
+//! each event from ETW instead, opt in to [`EtwEventWaiterBorrowed`] with
+//! [`EtwEventWaiter::new_borrowed_events`]. Both support blocking APIs and, with the `futures` feature, async APIs.
 //!
 //! To handle raw events on the ProcessTrace thread yourself, implement [`EventProcessor`] and pass
 //! it to [`ProcessTraceHandle`].
@@ -34,4 +35,4 @@ pub use event_record::*;
 pub use event_trace::{EventTrace, EventTraceIntoIter};
 pub use event_waiter::*;
 pub use processtrace::*;
-pub use waiter::{EtwEventWaiter, EtwEventWaiterOwned};
+pub use waiter::{EtwEventWaiter, EtwEventWaiterBorrowed};

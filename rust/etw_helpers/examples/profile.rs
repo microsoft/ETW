@@ -1,5 +1,5 @@
 //! Profiling workload for the event consumers: writes a steady stream of events to real-time ETW
-//! sessions and consumes them with `EtwEventWaiter` (lent events) and `EtwEventWaiterOwned`
+//! sessions and consumes them with `EtwEventWaiterBorrowed` (lent events) and `EtwEventWaiter`
 //! (queued copies), running both blocking phases and (with the `futures` feature) async phases.
 //!
 //! ```powershell
@@ -242,26 +242,26 @@ fn main() -> Result<(), etw_helpers::Error> {
     let count = event_count();
     println!(
         "sync  lent:  received {} of {count} events",
-        run_sync("SyncLent", EtwEventWaiter::new())?
+        run_sync("SyncLent", EtwEventWaiter::new_borrowed_events())?
     );
     println!(
         "sync  owned: received {} of {count} events",
-        run_sync(
-            "SyncOwned",
-            EtwEventWaiter::new_owned_events(EVENT_BUFFER_COUNT)
-        )?
+        run_sync("SyncOwned", EtwEventWaiter::new(EVENT_BUFFER_COUNT))?
     );
     #[cfg(feature = "futures")]
     {
         println!(
             "async lent:  received {} of {count} events",
-            futures::executor::block_on(run_async("AsyncLent", EtwEventWaiter::new()))?
+            futures::executor::block_on(run_async(
+                "AsyncLent",
+                EtwEventWaiter::new_borrowed_events()
+            ))?
         );
         println!(
             "async owned: received {} of {count} events",
             futures::executor::block_on(run_async(
                 "AsyncOwned",
-                EtwEventWaiter::new_owned_events(EVENT_BUFFER_COUNT)
+                EtwEventWaiter::new(EVENT_BUFFER_COUNT)
             ))?
         );
     }

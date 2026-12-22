@@ -1,4 +1,4 @@
-//! Functional tests for `EtwEventWaiter` and `EtwEventWaiterOwned` (blocking and async).
+//! Functional tests for `EtwEventWaiter` and `EtwEventWaiterBorrowed` (blocking and async).
 
 #![cfg_attr(not(feature = "futures"), allow(dead_code, unused_imports))]
 
@@ -12,7 +12,7 @@ use windows_sys::core::GUID;
 use crate::consumer::IntoEventStream;
 use crate::consumer::event_waiter::sealed::{Connect, SealedToken};
 use crate::consumer::{
-    EtwEventWaiter, EtwEventWaiterOwned, EventConsumer, EventIterator, EventIteratorAsync,
+    EtwEventWaiter, EtwEventWaiterBorrowed, EventConsumer, EventIterator, EventIteratorAsync,
     EventOrTimeout, EventProcessor, EventRecord, EventTrace, EventWaiter, EventWaiterAsync,
     ProcessTraceHandle,
 };
@@ -152,9 +152,9 @@ impl<P: EventProcessor> EventProcessor for CallbackObserver<P> {
 
 fn idle_owned_trace(
     test: &str,
-) -> Result<(RealtimeSession, EventTrace<EtwEventWaiterOwned>), crate::Error> {
+) -> Result<(RealtimeSession, EventTrace<EtwEventWaiter>), crate::Error> {
     let session = RealtimeSession::start(test)?;
-    let mut consumer = EtwEventWaiter::new_owned_events(16);
+    let mut consumer = EtwEventWaiter::new(16);
     let (returned, rx) = std::sync::mpsc::sync_channel(1);
     let thread = ProcessTraceHandle::from_session(
         &session.name,
@@ -398,7 +398,7 @@ where
 
 #[test]
 fn wait_for_single_event_timeout() -> Result<(), crate::Error> {
-    run_wait_for_single_event_timeout("Timeout-Lent", EtwEventWaiter::new)
+    run_wait_for_single_event_timeout("Timeout-Lent", EtwEventWaiter::new_borrowed_events)
 }
 
 #[test]
@@ -406,7 +406,8 @@ fn consume_event() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("ConsumeEvent")?;
     let provider_guid = session.provider_guid;
 
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     session.write(&[1, 2, 2]);
 
     waiter.wait(Some(WAIT), |evt| {
@@ -435,7 +436,8 @@ fn consume_event() -> Result<(), crate::Error> {
 #[test]
 fn panicking_handler_releases_event() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("PanicRelease")?;
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     session.write(&[1, 1]);
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -452,7 +454,7 @@ fn panicking_handler_releases_event() -> Result<(), crate::Error> {
 fn stop_file_trace() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("StopFile", 200)?;
 
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_borrowed_events())?;
     waiter.wait(Some(WAIT), |_| true)?;
     waiter.stop();
 
@@ -483,14 +485,14 @@ fn stop_file_trace_unblocks_blocked_callbacks() -> Result<(), crate::Error> {
     let (file_name, _) = write_events_to_file("StopUnblocks", 200)?;
 
     // Lent: take one event (leaving `slot == Slot::Lent`), then stop without calling `next()`.
-    let mut lent = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+    let mut lent = EventConsumer::from_file(&file_name, EtwEventWaiter::new_borrowed_events())?;
     assert!(lent.next().is_some());
     lent.stop();
     assert_eq!(lent.wait_finished(WAIT), Some(E_CANCELLED));
     let _ = lent.stop_and_wait();
 
     // Owned: capacity 1 fills immediately and blocks `OwnedProcessor`; stop must unblock it.
-    let mut owned = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(1))?;
+    let mut owned = EventConsumer::from_file(&file_name, EtwEventWaiter::new(1))?;
     assert!(owned.next().is_some());
     owned.stop();
     assert_eq!(owned.wait_finished(WAIT), Some(E_CANCELLED));
@@ -502,7 +504,8 @@ fn stop_file_trace_unblocks_blocked_callbacks() -> Result<(), crate::Error> {
 #[test]
 fn iterate() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("Iterate")?;
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     session.write(&[1; 5]);
 
     let mut count = 0;
@@ -524,25 +527,42 @@ fn iterate() -> Result<(), crate::Error> {
 
 #[test]
 fn timed_wait() -> Result<(), crate::Error> {
-    run_timed_wait("TimedWait-Lent", EtwEventWaiter::new_with_timeout)
+    run_timed_wait(
+        "TimedWait-Lent",
+        EtwEventWaiter::new_borrowed_events_with_timeout,
+    )
 }
 
 #[test]
 fn timed_next() -> Result<(), crate::Error> {
-    run_timed_next("TimedNext-Lent", EtwEventWaiter::new_with_timeout)
+    run_timed_next(
+        "TimedNext-Lent",
+        EtwEventWaiter::new_borrowed_events_with_timeout,
+    )
+}
+
+// Stopping can close the trace before the background thread has called ProcessTrace.
+#[test]
+fn stop_session_immediately() -> Result<(), crate::Error> {
+    let session = RealtimeSession::start("StopImmediately")?;
+    for _ in 0..20 {
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?
+            .stop_and_wait()?;
+    }
+    Ok(())
 }
 
 // --- Owned blocking tests ---
 
 #[test]
 fn owned_wait_for_single_event_timeout() -> Result<(), crate::Error> {
-    run_wait_for_single_event_timeout("Timeout-Owned", || EtwEventWaiter::new_owned_events(16))
+    run_wait_for_single_event_timeout("Timeout-Owned", || EtwEventWaiter::new(16))
 }
 
 #[test]
 fn owned_events_are_queued() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("Owned", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
 
     assert_eq!(waiter.wait_finished(WAIT), Some(S_OK));
 
@@ -570,7 +590,7 @@ fn owned_events_are_queued() -> Result<(), crate::Error> {
 #[test]
 fn stop_after_file_complete_preserves_queued_events() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("StopAfterComplete", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
 
     assert_eq!(waiter.wait_finished(WAIT), Some(S_OK));
     // Stopping an already-completed trace must be a no-op and preserve unread queued events.
@@ -594,8 +614,7 @@ fn owned_events_cancel() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("OwnedCancel")?;
     let provider_guid = session.provider_guid;
 
-    let mut waiter =
-        EventConsumer::from_session(&session.name, EtwEventWaiter::new_owned_events(1))?;
+    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new(1))?;
     session.write(&[1, 1, 1]);
 
     let ours = AtomicBool::new(false);
@@ -651,7 +670,7 @@ fn owned_panicking_handler_stops_trace() -> Result<(), crate::Error> {
 #[test]
 fn owned_panicking_handler_discards_queue() -> Result<(), crate::Error> {
     let (file_name, _) = write_events_to_file("OwnedPanicQueue", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
     assert_eq!(waiter.wait_finished(WAIT), Some(S_OK));
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -669,7 +688,7 @@ fn owned_panicking_handler_discards_queue() -> Result<(), crate::Error> {
 #[test]
 fn iterate_owned() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("IterateOwned", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
 
     let mut keywords = Vec::new();
     while let Some(evt) = waiter.next() {
@@ -688,7 +707,7 @@ fn iterate_owned() -> Result<(), crate::Error> {
 #[test]
 fn into_iter() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("IntoIter", 3)?;
-    let waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(1))?;
+    let waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(1))?;
 
     let events: Vec<EventRecord<'static>> = waiter.into_iter().collect();
     let keywords: Vec<u64> = events
@@ -704,25 +723,23 @@ fn into_iter() -> Result<(), crate::Error> {
 #[test]
 fn owned_timed_wait() -> Result<(), crate::Error> {
     run_timed_wait("TimedWait-Owned", |timeout| {
-        EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+        EtwEventWaiter::new_with_timeout(16, timeout)
     })
 }
 
 #[test]
 fn owned_timed_next() -> Result<(), crate::Error> {
     run_timed_next("TimedNext-Owned", |timeout| {
-        EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+        EtwEventWaiter::new_with_timeout(16, timeout)
     })
 }
 
 #[test]
 fn timed_into_iter() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("TimedIntoIter")?;
-    let mut iter = EventConsumer::from_session(
-        &session.name,
-        EtwEventWaiter::new_owned_events_with_timeout(16, SHORT),
-    )?
-    .into_iter();
+    let mut iter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_with_timeout(16, SHORT))?
+            .into_iter();
 
     let evt = assert_took(SHORT, || iter.next());
     assert!(matches!(evt, Some(EventOrTimeout::Timeout)));
@@ -739,14 +756,22 @@ fn timed_into_iter() -> Result<(), crate::Error> {
 
 // --- Async tests ---
 
+// Compile-time check: events can move between threads, and be held across an await in a spawned task.
+#[allow(dead_code)]
+fn events_are_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<EventRecord<'_>>();
+    check::<EventOrTimeout<'_>>();
+}
+
 // Compile-time check: async waits, lending `next_async()`, and owned streams are `Send`.
 #[cfg(feature = "futures")]
 #[allow(dead_code)]
 fn async_is_send<'a>(
-    waiter: &'a mut EtwEventWaiter,
-    waiter2: &'a mut EtwEventWaiter,
-    owned: EtwEventWaiterOwned,
-    trace: EventTrace<EtwEventWaiterOwned>,
+    waiter: &'a mut EtwEventWaiterBorrowed,
+    waiter2: &'a mut EtwEventWaiterBorrowed,
+    owned: EtwEventWaiter,
+    trace: EventTrace<EtwEventWaiter>,
 ) -> (impl Send + 'a, impl Send + 'a, impl Send, impl Send) {
     (
         EventWaiterAsync::wait_for_single_event_async(waiter, |_| true),
@@ -774,10 +799,11 @@ async fn wait_for_single_event_async_timeout() -> Result<(), crate::Error> {
         assert!(start.elapsed() >= SHORT);
     }
 
-    assert_times_out(&mut EtwEventWaiter::new(), true).await;
+    assert_times_out(&mut EtwEventWaiter::new_borrowed_events(), true).await;
 
     let session = RealtimeSession::start("TimeoutAsync")?;
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     assert_times_out(&mut waiter, true).await;
 
     session.write(&[1]);
@@ -810,7 +836,8 @@ async fn consume_event_async() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("ConsumeEventAsync")?;
     let provider_guid = session.provider_guid;
 
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     session.write(&[1, 2, 3]);
 
     waiter
@@ -846,7 +873,11 @@ async fn consume_event_async() -> Result<(), crate::Error> {
 #[cfg(feature = "futures")]
 #[tokio::test]
 async fn timed_wait_async() -> Result<(), crate::Error> {
-    run_timed_wait_async("TimedWaitAsync-Lent", EtwEventWaiter::new_with_timeout).await
+    run_timed_wait_async(
+        "TimedWaitAsync-Lent",
+        EtwEventWaiter::new_borrowed_events_with_timeout,
+    )
+    .await
 }
 
 #[cfg(feature = "futures")]
@@ -855,7 +886,8 @@ async fn lent_next_async_events() -> Result<(), crate::Error> {
     let session = RealtimeSession::start("StreamEvents")?;
     let provider_guid = session.provider_guid;
 
-    let mut waiter = EventConsumer::from_session(&session.name, EtwEventWaiter::new())?;
+    let mut waiter =
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_borrowed_events())?;
     session.write(&[1, 1, 1]);
 
     let mut kept = Vec::new();
@@ -903,7 +935,7 @@ async fn lent_next_async_events() -> Result<(), crate::Error> {
 #[tokio::test]
 async fn lent_next_async_ends_when_trace_completes() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("StreamComplete", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_borrowed_events())?;
 
     let mut keywords = Vec::new();
     while let Some(evt) = waiter.next_async().await {
@@ -921,14 +953,18 @@ async fn lent_next_async_ends_when_trace_completes() -> Result<(), crate::Error>
 #[cfg(feature = "futures")]
 #[tokio::test]
 async fn lent_timed_next_async() -> Result<(), crate::Error> {
-    run_timed_next_async("TimedNextAsync-Lent", EtwEventWaiter::new_with_timeout).await
+    run_timed_next_async(
+        "TimedNextAsync-Lent",
+        EtwEventWaiter::new_borrowed_events_with_timeout,
+    )
+    .await
 }
 
 #[cfg(feature = "futures")]
 #[tokio::test]
 async fn owned_events_async() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("OwnedAsync", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
 
     let mut keywords = Vec::new();
     let err = loop {
@@ -990,7 +1026,7 @@ async fn owned_events_cancel_when_idle_async() -> Result<(), crate::Error> {
 #[tokio::test]
 async fn iterate_owned_async() -> Result<(), crate::Error> {
     let (file_name, provider_guid) = write_events_to_file("IterateOwnedAsync", 3)?;
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
 
     let mut keywords = Vec::new();
     while let Some(evt) = waiter.next_async().await {
@@ -1012,7 +1048,7 @@ async fn into_stream() -> Result<(), crate::Error> {
     use futures::StreamExt;
 
     let (file_name, provider_guid) = write_events_to_file("IntoStream", 3)?;
-    let waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(1))?;
+    let waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new(1))?;
 
     let keywords: Vec<u64> = waiter
         .into_stream()
@@ -1030,7 +1066,7 @@ async fn into_stream() -> Result<(), crate::Error> {
 #[tokio::test]
 async fn owned_timed_wait_async() -> Result<(), crate::Error> {
     run_timed_wait_async("TimedWaitAsync-Owned", |timeout| {
-        EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+        EtwEventWaiter::new_with_timeout(16, timeout)
     })
     .await
 }
@@ -1039,7 +1075,7 @@ async fn owned_timed_wait_async() -> Result<(), crate::Error> {
 #[tokio::test]
 async fn owned_timed_next_async() -> Result<(), crate::Error> {
     run_timed_next_async("TimedNextAsync-Owned", |timeout| {
-        EtwEventWaiter::new_owned_events_with_timeout(16, timeout)
+        EtwEventWaiter::new_with_timeout(16, timeout)
     })
     .await
 }
@@ -1051,11 +1087,8 @@ async fn timed_into_stream() -> Result<(), crate::Error> {
 
     let session = RealtimeSession::start("TimedIntoStream")?;
     let mut stream = std::pin::pin!(
-        EventConsumer::from_session(
-            &session.name,
-            EtwEventWaiter::new_owned_events_with_timeout(16, SHORT),
-        )?
-        .into_stream()
+        EventConsumer::from_session(&session.name, EtwEventWaiter::new_with_timeout(16, SHORT))?
+            .into_stream()
     );
 
     let start = std::time::Instant::now();
@@ -1079,7 +1112,7 @@ async fn timed_into_stream() -> Result<(), crate::Error> {
 async fn async_max_duration_timeout_does_not_panic() -> Result<(), crate::Error> {
     let (file_name, _) = write_events_to_file("MaxTimeout", 1)?;
 
-    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+    let mut waiter = EventConsumer::from_file(&file_name, EtwEventWaiter::new_borrowed_events())?;
     waiter
         .wait_for_single_event_async_timeout(Duration::MAX, |evt| {
             assert!(matches!(evt, EventOrTimeout::Event(_)));
@@ -1088,8 +1121,10 @@ async fn async_max_duration_timeout_does_not_panic() -> Result<(), crate::Error>
         .await?;
     let _ = waiter.stop_and_wait();
 
-    let mut timed =
-        EventConsumer::from_file(&file_name, EtwEventWaiter::new_with_timeout(Duration::MAX))?;
+    let mut timed = EventConsumer::from_file(
+        &file_name,
+        EtwEventWaiter::new_borrowed_events_with_timeout(Duration::MAX),
+    )?;
     assert!(matches!(
         timed.next_async().await,
         Some(EventOrTimeout::Event(_))
@@ -1107,12 +1142,12 @@ async fn prelude_next_is_unambiguous() -> Result<(), crate::Error> {
 
     let (file_name, _) = write_events_to_file("PreludeNext", 2)?;
 
-    let mut lent = EventConsumer::from_file(&file_name, EtwEventWaiter::new())?;
+    let mut lent = EventConsumer::from_file(&file_name, EtwEventWaiter::new_borrowed_events())?;
     assert!(lent.next().is_some());
     assert!(lent.next_async().await.is_some());
     let _ = lent.stop_and_wait();
 
-    let mut owned = EventConsumer::from_file(&file_name, EtwEventWaiter::new_owned_events(16))?;
+    let mut owned = EventConsumer::from_file(&file_name, EtwEventWaiter::new(16))?;
     assert!(owned.next().is_some());
     assert!(owned.next_async().await.is_some());
     let _ = owned.stop_and_wait();

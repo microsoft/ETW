@@ -92,7 +92,7 @@ pub(crate) mod sealed {
 /// ```no_run
 /// use etw_helpers::consumer::{EtwEventWaiter, EventConsumer};
 ///
-/// let waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new_owned_events(1024))?;
+/// let waiter = EventConsumer::from_file("sample.etl", EtwEventWaiter::new(1024))?;
 /// for evt in waiter {
 ///     println!("event {}", evt.get_event_header().EventDescriptor.Id);
 /// }
@@ -159,7 +159,7 @@ pub(crate) fn call_or_cancel<W, T>(
         guard.cancel = None;
     }
 }
-/// What a timed wait's closure receives, and what a consumer created with `new_with_timeout`
+/// What a timed wait's closure receives, and what a consumer created with a timeout
 /// returns: the next event, or [`Timeout`](Self::Timeout) if none arrived in time.
 pub enum EventOrTimeout<'a> {
     /// The next event.
@@ -191,16 +191,16 @@ pub(crate) fn untimed_event(evt: EventOrTimeout<'_>) -> EventRecord<'_> {
 /// Waits for events one at a time, passing each to a closure.
 ///
 /// The closure receives an [`EventRecord<'_>`] (an [`EventOrTimeout<'_>`] for consumers created
-/// with `new_with_timeout`) that can't escape it; the ETW callback thread stays blocked until
+/// with a timeout) that can't escape it; the ETW callback thread stays blocked until
 /// the closure returns (or unwinds), so the event remains valid. Use [`EventRecord::into_owned`]
 /// to keep an event.
 pub trait EventWaiter {
     /// What [`wait_for_single_event`](Self::wait_for_single_event)'s closure receives:
-    /// [`EventRecord`], or [`EventOrTimeout`] for consumers created with `new_with_timeout`.
+    /// [`EventRecord`], or [`EventOrTimeout`] for consumers created with a timeout.
     type Event<'a>;
 
     /// Waits for the next event and passes it to `f`. For consumers created with
-    /// `new_with_timeout`, passes [`EventOrTimeout::Timeout`] instead if no event arrives within
+    /// a timeout, passes [`EventOrTimeout::Timeout`] instead if no event arrives within
     /// their timeout. Returning `false` from `f` stops the trace.
     ///
     /// Returns an error once ProcessTrace has completed.
@@ -209,7 +209,7 @@ pub trait EventWaiter {
         F: FnOnce(Self::Event<'_>) -> bool;
 
     /// Like [`wait_for_single_event`](Self::wait_for_single_event), but if no event arrives
-    /// within `timeout` (which overrides any timeout given to `new_with_timeout`), passes
+    /// within `timeout` (which overrides any timeout the consumer was created with), passes
     /// [`EventOrTimeout::Timeout`] to `f` and returns `Ok`, so the caller can do other work and
     /// then wait again. Returning `false` from `f` stops the trace, whichever it received.
     ///
@@ -219,7 +219,7 @@ pub trait EventWaiter {
     /// use std::time::Duration;
     /// use etw_helpers::consumer::{EtwEventWaiter, EventConsumer, EventOrTimeout, EventWaiter};
     ///
-    /// let mut waiter = EventConsumer::from_session("my-session", EtwEventWaiter::new_owned_events(1024))?;
+    /// let mut waiter = EventConsumer::from_session("my-session", EtwEventWaiter::new(1024))?;
     /// loop {
     ///     let result = waiter.wait_for_single_event_timeout(Duration::from_secs(1), |evt| {
     ///         match evt {
@@ -253,11 +253,11 @@ pub trait EventWaiter {
 pub trait EventWaiterAsync {
     /// What [`wait_for_single_event_async`](Self::wait_for_single_event_async)'s closure
     /// receives: [`EventRecord`], or [`EventOrTimeout`] for consumers created with
-    /// `new_with_timeout`.
+    /// a timeout.
     type Event<'a>;
 
     /// Waits for the next event and passes it to `f`. For consumers created with
-    /// `new_with_timeout`, passes [`EventOrTimeout::Timeout`] instead if no event arrives within
+    /// a timeout, passes [`EventOrTimeout::Timeout`] instead if no event arrives within
     /// their timeout. Returning `false` from `f` stops the trace.
     ///
     /// Returns an error once ProcessTrace has completed.
@@ -269,7 +269,7 @@ pub trait EventWaiterAsync {
         F: FnOnce(Self::Event<'_>) -> bool;
 
     /// Like [`wait_for_single_event_async`](Self::wait_for_single_event_async), but if no event
-    /// arrives within `timeout` (which overrides any timeout given to `new_with_timeout`), passes
+    /// arrives within `timeout` (which overrides any timeout the consumer was created with), passes
     /// [`EventOrTimeout::Timeout`] to `f` and returns `Ok`, so the caller can do other work and
     /// then wait again. Returning `false` from `f` stops the trace, whichever it received.
     ///
@@ -291,12 +291,12 @@ pub trait EventWaiterAsync {
 /// therefore a compile error. Use [`EventRecord::into_owned`] to keep an event.
 pub trait EventIterator {
     /// What [`next`](Self::next) returns: [`EventRecord`], or [`EventOrTimeout`] for consumers
-    /// created with `new_with_timeout`.
+    /// created with a timeout.
     type Item<'a>
     where
         Self: 'a;
 
-    /// Blocks until the next event arrives (for consumers created with `new_with_timeout`, at
+    /// Blocks until the next event arrives (for consumers created with a timeout, at
     /// most for their timeout, then returns [`EventOrTimeout::Timeout`]). Returns `None` once
     /// there are no more events.
     ///
@@ -319,12 +319,12 @@ pub trait EventIterator {
 /// ```
 pub trait EventIteratorAsync {
     /// What [`next_async`](Self::next_async) returns: [`EventRecord`], or [`EventOrTimeout`] for
-    /// consumers created with `new_with_timeout`.
+    /// consumers created with a timeout.
     type Item<'a>
     where
         Self: 'a;
 
-    /// Waits for the next event (for consumers created with `new_with_timeout`, at most for
+    /// Waits for the next event (for consumers created with a timeout, at most for
     /// their timeout, then returns [`EventOrTimeout::Timeout`]). Returns `None` once there are no
     /// more events.
     ///
@@ -338,7 +338,7 @@ pub trait EventIteratorAsync {
 #[cfg(feature = "futures")]
 pub trait IntoEventStream {
     /// The stream's items: `EventRecord<'static>`, or `EventOrTimeout<'static>` for consumers
-    /// created with `new_with_timeout`.
+    /// created with a timeout.
     type Item;
 
     /// Converts `self` into a stream of its events, which ends once ProcessTrace has completed and
@@ -348,7 +348,7 @@ pub trait IntoEventStream {
 
 /// An [`Iterator`] over the events of a consumer of owned events, returned by its
 /// [`into_iter`](IntoIterator::into_iter). Blocks until each event arrives (for consumers
-/// created with `new_with_timeout`, at most for their timeout, then yields
+/// created with a timeout, at most for their timeout, then yields
 /// [`EventOrTimeout::Timeout`]), and ends once ProcessTrace has completed and every queued
 /// event has been returned.
 pub struct OwnedIter<C>(pub(crate) C);
@@ -422,7 +422,9 @@ impl<T: sealed::NextAsync> EventIteratorAsync for T {
     }
 }
 
-/// A consumer created with `new_with_timeout`, which gives up waiting for an event after a
+/// A consumer created with [`EtwEventWaiter::new_with_timeout`](crate::consumer::EtwEventWaiter::new_with_timeout)
+/// or [`new_borrowed_events_with_timeout`](crate::consumer::EtwEventWaiter::new_borrowed_events_with_timeout),
+/// which gives up waiting for an event after a
 /// timeout. Use it like the consumer, except that it returns [`EventOrTimeout`] rather than
 /// [`EventRecord`], so a blocking `next()` on a real-time session that receives no events
 /// returns [`EventOrTimeout::Timeout`] instead of blocking until the session stops.
@@ -431,7 +433,7 @@ impl<T: sealed::NextAsync> EventIteratorAsync for T {
 /// use std::time::Duration;
 /// use etw_helpers::consumer::{EtwEventWaiter, EventConsumer, EventIterator, EventOrTimeout};
 ///
-/// let consumer = EtwEventWaiter::new_with_timeout(Duration::from_secs(1));
+/// let consumer = EtwEventWaiter::new_with_timeout(1024, Duration::from_secs(1));
 /// let mut waiter = EventConsumer::from_session("my-session", consumer)?;
 /// while let Some(evt) = waiter.next() {
 ///     match evt {
@@ -447,12 +449,12 @@ impl<T: sealed::NextAsync> EventIteratorAsync for T {
 /// Timeouts passed to `wait_for_single_event_timeout` and
 /// `wait_for_single_event_async_timeout` override this one.
 ///
-/// Events are lent as before, so holding one across the next call to `next()` is still a
+/// `next()` still borrows the consumer, so holding one across the next call to `next()` is still a
 /// compile error:
 ///
 /// ```compile_fail
 /// # use etw_helpers::consumer::EventIterator;
-/// # fn f(waiter: &mut etw_helpers::consumer::WithTimeout<etw_helpers::consumer::EtwEventWaiter>) {
+/// # fn f(waiter: &mut etw_helpers::consumer::WithTimeout<etw_helpers::consumer::EtwEventWaiterBorrowed>) {
 /// let first = waiter.next();
 /// let second = waiter.next(); // error[E0499]: cannot borrow `*waiter` as mutable more than once
 /// drop(first);

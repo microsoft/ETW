@@ -9,19 +9,20 @@ entire event into a buffer so it can be sent to a different thread, or both. The
 but they are not idiomatic Rust.
 
 This crate aims to provide a more idiomatic Rust interface for ETW by offering event consumers that can be iterated over
-with a simple loop, or async waited on. The crate will handle the threading  and lifetime issues internally, and will
-avoid making any copies of the event data unless explicitly requested.
+with a simple loop, or async waited on. The crate will handle the threading and lifetime issues internally. By default,
+each event is copied once into a queue; you can opt in to borrowing events straight from ETW's buffers instead, and the
+borrow checker makes sure that's safe.
 
 ## Features
 
-The event consumers (`EtwEventWaiter` and `EtwEventWaiterOwned`) synchronize between the ETW
+The event consumers (`EtwEventWaiter` and `EtwEventWaiterBorrowed`) synchronize between the ETW
 thread and the caller through Win32 SRW locks and condition variables (plus a `Waker` for async APIs), without needing
 any channel crate.
 
 | Feature | Enabled by default | Provides |
 |---|---|---|
 | `std` | yes | Everything that needs the standard library, which every feature below implies. Without it, the crate is `no_std` (it still needs `alloc`) and only the blocking consumers are available. (The ProcessTrace thread still uses `std` internally for now.) |
-| `futures` | yes | Async APIs that work with any executor: `EventIteratorAsync` and `EventWaiterAsync` on both `EtwEventWaiter` and `EtwEventWaiterOwned`, plus `IntoEventStream` on `EtwEventWaiterOwned` |
+| `futures` | yes | Async APIs that work with any executor: `EventIteratorAsync` and `EventWaiterAsync` on both `EtwEventWaiter` and `EtwEventWaiterBorrowed`, plus `IntoEventStream` on `EtwEventWaiter` |
 | `hotpath` | no | Profiling instrumentation via [hotpath-rs](https://hotpath.rs); without this feature, hotpath isn't a dependency at all |
 | `hotpath-alloc` | no | `hotpath`, plus per-function allocation tracking |
 
@@ -48,28 +49,30 @@ The consumers' APIs are trait methods, so import the traits (`use etw_helpers::c
 | Trait | Methods | Implemented by |
 |---|---|---|
 | `EventConsumer` | `from_file()` / `from_session()`, which start a trace and return an `EventTrace` | every consumer |
-| `EventIterator` | lending `next()` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
-| `EventIteratorAsync` | lending `async` `next_async()` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
-| `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` |
-| `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | `EtwEventWaiter`, `EtwEventWaiterOwned` (with `futures`) |
-| `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | `EtwEventWaiterOwned` (with `futures`) |
+| `EventIterator` | lending `next()` | `EtwEventWaiter`, `EtwEventWaiterBorrowed` |
+| `EventIteratorAsync` | lending `async` `next_async()` | `EtwEventWaiter`, `EtwEventWaiterBorrowed` (with `futures`) |
+| `EventWaiter` | `wait_for_single_event`, `wait_for_single_event_timeout` | `EtwEventWaiter`, `EtwEventWaiterBorrowed` |
+| `EventWaiterAsync` | `wait_for_single_event_async`, `wait_for_single_event_async_timeout` | `EtwEventWaiter`, `EtwEventWaiterBorrowed` (with `futures`) |
+| `IntoEventStream` | `into_stream()`, a `futures::Stream` of owned events | `EtwEventWaiter` (with `futures`) |
 
 An `EventTrace<C>` owns the background thread and implements each of these traits (and `IntoIterator`) that its
 consumer `C` does. Dropping it stops the trace, and `stop()` stops it without dropping the consumer (a real-time trace still delivers its
 buffered events); `stop_and_wait()` also waits for the thread and returns ProcessTrace's
 result.
 
-Each waiter comes in two kinds:
+The waiter comes in two kinds:
 
-- `EtwEventWaiter::new()` lends each event straight from the ETW buffer, with no copies. ProcessTrace waits until you
-  move on to the next event, and the borrow checker rejects holding an event across calls to `next()`.
-- `EtwEventWaiter::new_owned_events(event_buffer_count)` returns an `EtwEventWaiterOwned`, which copies each event into a queue of up to
-  `event_buffer_count` events, so ProcessTrace only waits when the queue is full. Its events are always
+- `EtwEventWaiter::new(event_buffer_count)`, the default choice, copies each event into a queue of up to
+  `event_buffer_count` events, so ProcessTrace only waits when the queue is full. It takes the whole queue at once, so
+  up to twice that many events can be in memory. Its events are always
   owned (`evt.is_owned()`), so it also converts into a standard `Iterator` (`into_iter()`, or a `for` loop) and, for the
   async ones, a `futures::Stream` (`into_stream()`).
+- `EtwEventWaiter::new_borrowed_events()` opts in to an `EtwEventWaiterBorrowed`, which lends each event straight from the
+  ETW buffer, with no copies. ProcessTrace waits until you move on to the next event, and the borrow checker rejects
+  holding an event across calls to `next()`. See [Borrowing events](#borrowing-events) for when to use it.
 
-Every consumer can also be created with a timeout (`new_with_timeout(timeout)` and
-`new_owned_events_with_timeout(event_buffer_count, timeout)`), which returns it wrapped in `WithTimeout<C>`. It's used the same way, but it gives up waiting for an event after
+Every consumer can also be created with a timeout (`new_with_timeout(event_buffer_count, timeout)` and
+`new_borrowed_events_with_timeout(timeout)`), which returns it wrapped in `WithTimeout<C>`. It's used the same way, but it gives up waiting for an event after
 the timeout: `next()`, `into_iter()`, `into_stream()` and the `wait_for_single_event*` closures then get
 `EventOrTimeout::Timeout` instead of `EventOrTimeout::Event(evt)`. That way, a real-time session that receives no events
 can't block `next()` until something else stops the session. The traits' `Event`/`Item` types are `EventRecord` for
@@ -79,8 +82,8 @@ plain consumers and `EventOrTimeout` for timed ones.
 
 Starting or consuming ETW sessions requires administrator rights or membership in the "Performance Log Users" group.
 
-For complete, commented programs, see `examples/basic_sync.rs` (lent events, and owned events in a `for` loop) and
-`examples/basic_async.rs` (a lending async stream, and a `futures::Stream` of owned events), which read `sample.etl`, and
+For complete, commented programs, see `examples/basic_sync.rs` (owned events in a `for` loop, and borrowed events) and
+`examples/basic_async.rs` (a `futures::Stream` of owned events, and borrowed events), which read `sample.etl`, and
 `examples/basic_realtime.rs` (reading a running real-time session named `SampleSession` with timeouts):
 
 ```powershell
@@ -96,8 +99,8 @@ use etw_helpers::consumer::prelude::*;
 use etw_helpers::consumer::EtwEventWaiter;
 
 fn main() -> Result<(), etw_helpers::Error> {
-    // Reads the file on a background thread, delivering its events to the waiter.
-    let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new())?;
+    // Reads the file on a background thread, which queues copies of up to 1024 events for the waiter.
+    let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new(1024))?;
 
     // next() returns None once the end of the file is reached.
     let mut kept = Vec::new();
@@ -105,7 +108,8 @@ fn main() -> Result<(), etw_helpers::Error> {
         let header = evt.get_event_header();
         println!("event {} with {} bytes of payload", header.EventDescriptor.Id, evt.get_user_data().len());
 
-        // Events borrow from the ETW buffer; copy the ones you want to keep.
+        // Events from next() are tied to the waiter; detach the ones you want to keep. That
+        // doesn't copy them again.
         if header.EventDescriptor.Id == 1 {
             kept.push(evt.into_owned());
         }
@@ -118,7 +122,7 @@ fn main() -> Result<(), etw_helpers::Error> {
 ```
 
 Instead of `next()`, you can handle one event at a time with a closure. Returning `false` stops the trace. With a
-timeout (which overrides any timeout from `new_with_timeout`), the closure gets `EventOrTimeout::Timeout` if no event
+timeout (which overrides any timeout the waiter was created with), the closure gets `EventOrTimeout::Timeout` if no event
 arrives in time, and you can do other work before waiting again:
 
 ```rust
@@ -138,27 +142,43 @@ loop {
 }
 ```
 
-### Buffering events
-
-If handling events can be slow, let ProcessTrace run ahead by queueing copies of the events:
+A trace of owned events is also a standard iterator, so it works in a `for` loop, and its events can be kept without
+calling `into_owned()`:
 
 ```rust
-use etw_helpers::consumer::{EtwEventWaiter, EventConsumer};
+let waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new(1024))?;
 
-let waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new_owned_events(1024))?;
-
-// A standard iterator, which ends once ProcessTrace has completed.
+// Ends once ProcessTrace has completed.
 for evt in waiter {
-    // Always an owned copy, so it can be kept without calling into_owned()
+    println!("event {}", evt.get_event_header().EventDescriptor.Id);
 }
 ```
 
+### Borrowing events
+
+`EtwEventWaiter::new_borrowed_events()` reads each event straight from the ETW buffer instead of copying it. ETW waits
+while you handle each one:
+
+```rust
+let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new_borrowed_events())?;
+while let Some(evt) = waiter.next() {
+    let record = evt.as_raw(); // Some(&EVENT_RECORD)
+}
+```
+
+For typical events this is slower than the default, because handing each event over between threads costs more than copying
+it. Use it if:
+
+- you need the original `EVENT_RECORD`, for APIs such as `TdhGetEventInformation` (`as_raw()` returns `None` for owned
+  events);
+- memory matters, and your events are large and handled slowly (or use a small `event_buffer_count`); or
+- your events are tens of kilobytes each, where not copying them can be faster. Measure it with your own events.
+
 ### Async
 
-With the `futures` feature, `EtwEventWaiter` offers a lending `next_async()` as an `async fn`
-(`EventIteratorAsync`) and the async closure API (`EventWaiterAsync`, alongside its blocking APIs).
-`EtwEventWaiter::new_owned_events(n)` queues copies, and `into_stream()`
-(`IntoEventStream`) turns it into a `futures::Stream`.
+With the `futures` feature, both waiters offer a lending `next_async()` as an `async fn`
+(`EventIteratorAsync`) and the async closure API (`EventWaiterAsync`, alongside their blocking APIs).
+`into_stream()` (`IntoEventStream`) turns an `EtwEventWaiter` into a `futures::Stream`.
 Timeouts use [futures-timer](https://crates.io/crates/futures-timer), so they don't
 depend on a particular executor.
 
@@ -166,7 +186,7 @@ depend on a particular executor.
 use etw_helpers::consumer::prelude::*;
 use etw_helpers::consumer::EtwEventWaiter;
 
-let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new())?;
+let mut waiter = EventConsumer::from_file("trace.etl", EtwEventWaiter::new(1024))?;
 
 while let Some(evt) = waiter.next_async().await {
     println!("event {}", evt.get_event_header().EventDescriptor.Id);
@@ -194,7 +214,7 @@ let session = SessionBuilder::new_file_mode(SESSION_NAME, "trace.etl", FileMode:
     .start(true)?; // true: replace a running session with the same name
 session.enable_provider(&provider, 0xFF)?; // 0xFF: all levels
 
-let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new())?;
+let mut waiter = EventConsumer::from_session(SESSION_NAME, EtwEventWaiter::new(1024))?;
 ```
 
 ### Profiling

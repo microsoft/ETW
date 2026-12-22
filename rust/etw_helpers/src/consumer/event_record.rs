@@ -8,7 +8,15 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 
 /// An ETW event, either borrowed from the ETW callback, deep-copied into owned storage, or
 /// backed by validated serialized bytes (see [`EventRecord::from_serialized`]).
+///
+/// Events are immutable and can be sent to and shared between threads, for as long as `'a` allows.
 pub struct EventRecord<'a>(EventRecordInner<'a>);
+
+// SAFETY: only `EventRecordInner::Raw` isn't `Send` and `Sync` already, because `EVENT_RECORD` holds
+// raw pointers. Its constructors require everything they point to to stay valid and unmodified for
+// `'a` whichever thread reads it, and `EventRecord` never writes through them.
+unsafe impl Send for EventRecord<'_> {}
+unsafe impl Sync for EventRecord<'_> {}
 
 enum EventRecordInner<'a> {
     /// A deep copy of an event; see [`EventRecord::into_owned`].
@@ -284,7 +292,8 @@ impl<'a> EventRecord<'a> {
     ///
     /// All non-null buffers referenced by `evt` (`UserData` for `UserDataLength` bytes,
     /// `ExtendedData` for `ExtendedDataCount` aligned `EVENT_HEADER_EXTENDED_DATA_ITEM`s, and each
-    /// item's `DataPtr` for `DataSize` bytes) must be valid, readable, and unmodified for `'a`.
+    /// item's `DataPtr` for `DataSize` bytes) must be valid, readable, and unmodified for `'a`, from
+    /// any thread (`EventRecord` is `Send` and `Sync`).
     pub unsafe fn from_ref(evt: &'a EVENT_RECORD) -> Self {
         EventRecord(EventRecordInner::Raw(evt))
     }
@@ -296,7 +305,8 @@ impl<'a> EventRecord<'a> {
     /// # Safety
     ///
     /// If non-null and aligned, `evt` must point to a valid `EVENT_RECORD` whose header,
-    /// user data and extended data buffers stay valid and unmodified for the caller-chosen lifetime `'a`.
+    /// user data and extended data buffers stay valid and unmodified for the caller-chosen lifetime
+    /// `'a`, from any thread (`EventRecord` is `Send` and `Sync`).
     pub unsafe fn from_ptr(evt: *const EVENT_RECORD) -> Result<Self, crate::Error> {
         if evt.is_null() || !evt.is_aligned() {
             Err(crate::Error::from_hresult(crate::error::E_UNEXPECTED))
@@ -324,7 +334,9 @@ impl<'a> EventRecord<'a> {
         matches!(self.0, EventRecordInner::Serialized(_))
     }
 
-    /// Returns the underlying `EVENT_RECORD` reference if this event borrows one.
+    /// Returns the underlying `EVENT_RECORD` reference if this event borrows one, as events from
+    /// [`EtwEventWaiter::new_borrowed_events`](crate::consumer::EtwEventWaiter::new_borrowed_events)
+    /// do. Owned and serialized events don't.
     pub fn as_raw(&self) -> Option<&'a EVENT_RECORD> {
         match &self.0 {
             EventRecordInner::Raw(evt) => Some(evt),

@@ -1,5 +1,6 @@
 //! A basic example of reading events from a log file with the async consumers: first with a
-//! lending async stream, then with a standard `futures::Stream` of owned events. See
+//! standard `futures::Stream` of owned events, then opting in to borrowing each event straight from
+//! ETW's buffers. See
 //! `basic_sync.rs` for the blocking consumers.
 //!
 //! ```powershell
@@ -24,46 +25,19 @@ fn main() -> Result<(), etw_helpers::Error> {
     // The async consumers work with any executor. This example uses the simple one from the
     // `futures` crate, which runs the future to completion on the current thread.
     futures::executor::block_on(async {
-        read_lending_stream().await?;
-        read_owned_stream().await
+        read_owned_stream().await?;
+        read_borrowed_events().await
     })
-}
-
-/// A lending stream reads events straight from ETW's buffers, without copying, and waits for
-/// each one asynchronously. ETW waits while you handle each event.
-async fn read_lending_stream() -> Result<(), etw_helpers::Error> {
-    // Open the log file and start reading it on a background thread. The events go to an
-    // `EtwEventWaiter`, which lends each event to its caller. The returned trace owns the
-    // background thread, and has the same methods as the `EtwEventWaiter`.
-    let mut stream = EventConsumer::from_file(FILE_NAME, EtwEventWaiter::new())?;
-
-    let mut count = 0;
-    // `next_async().await` waits for the next event, and returns `None` once the whole file has
-    // been read. Each event borrows `stream`, so it can't be kept past this loop iteration (copy
-    // it with `into_owned()` to keep it). That's also why this isn't a `futures::Stream`, whose
-    // items can't borrow from the stream.
-    while let Some(evt) = stream.next_async().await {
-        count += 1;
-        if count <= 3 {
-            print_event("lent", &evt);
-        }
-    }
-    println!("Read {count} lent events");
-
-    // Stop the trace and wait for the background thread to exit. This reports any error that
-    // stopped ETW from reading the whole file; ETW has already finished, so it doesn't block for
-    // long. (Dropping `stream` also stops the trace, but without waiting or reporting errors.)
-    stream.stop_and_wait()
 }
 
 /// Owned events are copied out of ETW's buffers into a queue, so they can be delivered as a
 /// standard `futures::Stream`.
 async fn read_owned_stream() -> Result<(), etw_helpers::Error> {
-    // An owned-events waiter queues copies of up to 1024 events. ETW only waits for you when the
-    // queue is full.
-    let consumer = EtwEventWaiter::new_owned_events(1024);
+    // The waiter queues copies of up to 1024 events. ETW only waits for you when the queue is full.
+    let consumer = EtwEventWaiter::new(1024);
 
-    // Open the log file and start reading it on a background thread, as above.
+    // Open the log file and start reading it on a background thread. The returned trace owns the
+    // background thread, and has the same methods as the `EtwEventWaiter`.
     let waiter = EventConsumer::from_file(FILE_NAME, consumer)?;
 
     // `into_stream()` converts the trace into a `futures::Stream` of owned events, which ends once
@@ -79,6 +53,34 @@ async fn read_owned_stream() -> Result<(), etw_helpers::Error> {
 
     Ok(())
 }
+
+/// Borrowed events are read straight from ETW's buffers, without copying, but ETW waits while you
+/// handle each one. For typical small events that's slower than copying them, so only opt in to it if
+/// you need the original `EVENT_RECORD` (`as_raw()`), or your events are large.
+async fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
+    // Open the log file and start reading it on a background thread, as above, but lend each event
+    // to its caller instead of queueing copies.
+    let mut stream = EventConsumer::from_file(FILE_NAME, EtwEventWaiter::new_borrowed_events())?;
+
+    let mut count = 0;
+    // `next_async().await` waits for the next event, and returns `None` once the whole file has
+    // been read. Each event borrows `stream`, so it can't be kept past this loop iteration (copy
+    // it with `into_owned()` to keep it). That's also why this isn't a `futures::Stream`, whose
+    // items can't borrow from the stream.
+    while let Some(evt) = stream.next_async().await {
+        count += 1;
+        if count <= 3 {
+            print_event("borrowed", &evt);
+        }
+    }
+    println!("Read {count} borrowed events");
+
+    // Stop the trace and wait for the background thread to exit. This reports any error that
+    // stopped ETW from reading the whole file; ETW has already finished, so it doesn't block for
+    // long. (Dropping `stream` also stops the trace, but without waiting or reporting errors.)
+    stream.stop_and_wait()
+}
+
 /// Prints a summary of an event: its provider, ID and payload size.
 fn print_event(label: &str, evt: &EventRecord) {
     let header = evt.get_event_header();

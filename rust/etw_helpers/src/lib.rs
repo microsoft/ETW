@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod consumer;
 pub mod controller;
 mod error;
+mod name;
 
 pub use error::{Error, hresult_from_win32};
 #[cfg(test)]
