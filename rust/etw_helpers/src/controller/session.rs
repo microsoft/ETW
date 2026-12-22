@@ -1,6 +1,4 @@
-use alloc::borrow::Cow;
-use alloc::string::ToString;
-use core::mem::ManuallyDrop;
+use std::borrow::Cow;
 
 use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Diagnostics::Etw::*};
 use windows_sys::core::PCWSTR;
@@ -9,8 +7,8 @@ use crate::name::{NAME_LEN, encode_name};
 
 /// Gets a handle to an already-running ETW session by name.
 ///
-/// The returned handle **stops the session when dropped**; call
-/// [`ControlTraceHandle::manual_stop`] to leave it running.
+/// Dropping the returned handle leaves the session running, since you didn't start it. Call
+/// [`ControlTraceHandle::stop`] to stop it.
 ///
 /// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or is
 /// 1024 or more UTF-16 code units long.
@@ -25,15 +23,18 @@ fn wsz_get_existing_session(wsz_session_name: PCWSTR) -> Result<ControlTraceHand
         let err = ControlTraceW(
             CONTROLTRACE_HANDLE { Value: 0 },
             wsz_session_name,
-            &mut properties.props,
+            (&raw mut properties).cast(),
             EVENT_TRACE_CONTROL_QUERY,
         );
         if err != ERROR_SUCCESS {
             Err(crate::Error::from_win32(err))
         } else {
-            Ok(ControlTraceHandle(CONTROLTRACE_HANDLE {
-                Value: properties.props.Wnode.Anonymous1.HistoricalContext,
-            }))
+            Ok(ControlTraceHandle {
+                handle: CONTROLTRACE_HANDLE {
+                    Value: properties.props.Wnode.Anonymous1.HistoricalContext,
+                },
+                stop_on_drop: false,
+            })
         }
     }
 }
@@ -48,13 +49,13 @@ struct EventTraceProperties {
 impl EventTraceProperties {
     // Byte offsets of the inline name buffers, as ETW expects in LoggerNameOffset/LogFileNameOffset
     const SESSION_NAME_OFFSET: u32 =
-        core::mem::offset_of!(EventTraceProperties, session_name) as u32;
-    const FILE_NAME_OFFSET: u32 = core::mem::offset_of!(EventTraceProperties, file_name) as u32;
+        std::mem::offset_of!(EventTraceProperties, session_name) as u32;
+    const FILE_NAME_OFFSET: u32 = std::mem::offset_of!(EventTraceProperties, file_name) as u32;
 
     fn empty_for_query() -> EventTraceProperties {
         unsafe {
-            let mut props: EventTraceProperties = core::mem::zeroed();
-            props.props.Wnode.BufferSize = core::mem::size_of::<Self>() as u32;
+            let mut props: EventTraceProperties = std::mem::zeroed();
+            props.props.Wnode.BufferSize = std::mem::size_of::<Self>() as u32;
             props.props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
 
             props.props.LoggerNameOffset = Self::SESSION_NAME_OFFSET;
@@ -65,38 +66,60 @@ impl EventTraceProperties {
     }
 }
 
-pub struct ControlTraceHandle(CONTROLTRACE_HANDLE);
+/// A running ETW session.
+///
+/// Dropping one returned by [`EtwSessionBuilder::start`] **stops the session**, ignoring any error;
+/// call [`detach`](Self::detach) to leave it running, or [`stop`](Self::stop) to find out whether it
+/// stopped. Dropping one returned by [`get_existing_session`] leaves the session running.
+pub struct ControlTraceHandle {
+    handle: CONTROLTRACE_HANDLE,
+    stop_on_drop: bool,
+}
 
 impl Drop for ControlTraceHandle {
     fn drop(&mut self) {
-        let mut props = EventTraceProperties::empty_for_query();
-        unsafe {
-            let ptr = &mut props.props as *mut EVENT_TRACE_PROPERTIES;
-            let _ = StopTraceW(self.0, core::ptr::null(), ptr);
+        if self.stop_on_drop {
+            let _ = self.control(EVENT_TRACE_CONTROL_STOP);
         }
     }
 }
 
-// These values are all mutually exclusive
+/// Counts of a session's buffers and lost events, since it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionStatistics {
+    /// Events that weren't recorded, because no buffer had room for them. If there are any, use more
+    /// or larger buffers; see [`EtwSessionBuilder::buffer_counts`].
+    pub events_lost: u32,
+    /// Buffers written to the log file or delivered in real time.
+    pub buffers_written: u32,
+    /// Buffers that couldn't be written to the log file.
+    pub log_buffers_lost: u32,
+    /// Buffers that couldn't be delivered in real time, usually because the consumer is too slow.
+    pub real_time_buffers_lost: u32,
+}
+
+/// How a session writes its log file.
+#[non_exhaustive]
 pub enum FileMode {
+    /// Writes to one file, with no maximum size.
     Sequential,
     /// Overwrites the oldest events once the file reaches `maximum_file_size_in_kilobytes`.
-    Circular {
-        maximum_file_size_in_kilobytes: u32,
-    },
+    Circular { maximum_file_size_in_kilobytes: u32 },
     //Append, // Nobody should or does use this, so we're not going to implement it
     /// Starts a new file each time the current one reaches `maximum_file_size_in_kilobytes`.
     /// The file name must contain a `%d` format specifier.
-    NewFile {
-        maximum_file_size_in_kilobytes: u32,
-    },
+    NewFile { maximum_file_size_in_kilobytes: u32 },
 }
 
-pub enum LogFileMode {
+enum LogFileMode {
     File(FileMode),
     Buffering,
+    RealTime,
 }
 
+/// Configures and starts a session. Created by [`SessionBuilder`].
+#[must_use = "a session doesn't run until it's started"]
 pub struct EtwSessionBuilder<FM> {
     //props: EventTraceProperties,
     session_name: Cow<'static, str>,
@@ -109,7 +132,8 @@ pub struct EtwSessionBuilder<FM> {
     nonpaged: bool,
     _system_logger: bool,
     realtime: bool,
-    _p: core::marker::PhantomData<FM>,
+    replace_existing: bool,
+    _p: std::marker::PhantomData<FM>,
 }
 
 #[doc(hidden)]
@@ -120,12 +144,14 @@ impl SessionMode for FileModeSession {}
 #[doc(hidden)]
 pub struct BufferingModeSession {}
 impl SessionMode for BufferingModeSession {}
+#[doc(hidden)]
+pub struct RealtimeModeSession {}
+impl SessionMode for RealtimeModeSession {}
 
 // Options only available to file mode sessions
 impl EtwSessionBuilder<FileModeSession> {
     /// Also delivers events to real-time consumers (see
-    /// [`ProcessTraceHandle::from_session`](crate::consumer::ProcessTraceHandle::from_session))
-    /// in addition to writing them to the log file.
+    /// [`Trace::open_session`](crate::consumer::Trace::open_session)) in addition to writing them to the log file.
     pub fn realtime_event_delivery(mut self) -> Self {
         self.realtime = true;
         self
@@ -135,6 +161,7 @@ impl EtwSessionBuilder<FileModeSession> {
 // Options only available to buffering mode sessions
 impl EtwSessionBuilder<BufferingModeSession> {}
 
+/// Creates builders for each kind of session.
 pub struct SessionBuilder {}
 
 impl SessionBuilder {
@@ -143,6 +170,15 @@ impl SessionBuilder {
     pub fn new_buffering_mode(session_name: &str) -> EtwSessionBuilder<BufferingModeSession> {
         let mut builder = EtwSessionBuilder::create(session_name);
         builder.log_file_mode = LogFileMode::Buffering;
+
+        builder
+    }
+
+    /// Creates a builder for a session that only delivers events to real-time consumers (see
+    /// [`Trace::open_session`](crate::consumer::Trace::open_session)), and does not write a log file.
+    pub fn new_realtime_mode(session_name: &str) -> EtwSessionBuilder<RealtimeModeSession> {
+        let mut builder = EtwSessionBuilder::create(session_name);
+        builder.log_file_mode = LogFileMode::RealTime;
 
         builder
     }
@@ -178,7 +214,8 @@ where
             nonpaged: false,
             _system_logger: false,
             realtime: false,
-            _p: core::marker::PhantomData,
+            replace_existing: false,
+            _p: std::marker::PhantomData,
         }
     }
 
@@ -207,21 +244,22 @@ where
         self
     }
 
+    /// Stops any running session with the same name before starting. Without this, starting fails if
+    /// the name is already in use.
+    pub fn replace_existing(mut self) -> Self {
+        self.replace_existing = true;
+        self
+    }
+
     /// Starts the session.
-    ///
-    /// If `recreate_existing_session` is true, any running session with the same name is
-    /// stopped first; otherwise starting fails if the name is already in use.
     ///
     /// Fails with `ERROR_INVALID_PARAMETER` if the session or file name contains a nul character or
     /// is 1024 or more UTF-16 code units long.
     ///
     /// The returned handle **stops the session when dropped**; call
-    /// [`ControlTraceHandle::manual_stop`] to leave it running.
+    /// [`ControlTraceHandle::detach`] to leave it running.
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwSessionBuilder"))]
-    pub fn start(
-        self,
-        recreate_existing_session: bool,
-    ) -> Result<ControlTraceHandle, crate::Error> {
+    pub fn start(self) -> Result<ControlTraceHandle, crate::Error> {
         // TODO: Validate
 
         let mut max_file_size = 0;
@@ -232,8 +270,8 @@ where
 
         let mut log_file_mode;
 
-        if let LogFileMode::File(file_mode) = self.log_file_mode {
-            match file_mode {
+        if let LogFileMode::File(file_mode) = &self.log_file_mode {
+            match *file_mode {
                 FileMode::Circular {
                     maximum_file_size_in_kilobytes: kb,
                 } => {
@@ -262,7 +300,10 @@ where
                 log_file_mode |= EVENT_TRACE_REAL_TIME_MODE;
             }
         } else {
-            log_file_mode = EVENT_TRACE_BUFFERING_MODE;
+            log_file_mode = match self.log_file_mode {
+                LogFileMode::RealTime => EVENT_TRACE_REAL_TIME_MODE,
+                _ => EVENT_TRACE_BUFFERING_MODE,
+            };
             properties.props.LogFileNameOffset = 0;
         }
 
@@ -287,47 +328,88 @@ where
         };
 
         unsafe {
-            if recreate_existing_session {
-                // Stop any existing session with this name; ignore errors so StartTrace reports them.
-                drop(wsz_get_existing_session(properties.session_name.as_ptr()));
+            if self.replace_existing {
+                // Ignore errors, so StartTrace reports them.
+                let _ = wsz_get_existing_session(properties.session_name.as_ptr())
+                    .and_then(ControlTraceHandle::stop);
             }
 
-            let ptr = &mut properties.props as *mut EVENT_TRACE_PROPERTIES;
+            let ptr = (&raw mut properties).cast();
             let err = StartTraceW(&mut session_handle, properties.session_name.as_ptr(), ptr);
 
             if err != ERROR_SUCCESS {
                 Err(crate::Error::from_win32(err))
             } else {
-                Ok(ControlTraceHandle(session_handle))
+                Ok(ControlTraceHandle {
+                    handle: session_handle,
+                    stop_on_drop: true,
+                })
             }
         }
     }
 }
 
 impl ControlTraceHandle {
-    /// Prevents the session from being stopped when the handle is dropped, so it
-    /// keeps running after this process is done with it.
-    pub fn manual_stop(self) -> ManuallyDrop<Self> {
-        ManuallyDrop::new(self)
+    /// Leaves the session running when the handle is dropped, even after this process exits.
+    pub fn detach(mut self) -> Self {
+        self.stop_on_drop = false;
+        self
+    }
+
+    /// Stops the session, whether or not dropping the handle would. Returns its final statistics.
+    pub fn stop(self) -> Result<SessionStatistics, crate::Error> {
+        // Either way, there's no point in trying again when dropped.
+        self.detach().control(EVENT_TRACE_CONTROL_STOP)
+    }
+
+    /// Gets the session's statistics so far, such as how many events it has lost.
+    pub fn statistics(&self) -> Result<SessionStatistics, crate::Error> {
+        self.control(EVENT_TRACE_CONTROL_QUERY)
+    }
+
+    fn control(&self, code: EVENT_TRACE_CONTROL) -> Result<SessionStatistics, crate::Error> {
+        let mut properties = EventTraceProperties::empty_for_query();
+        // SAFETY: `props` starts an `EventTraceProperties`, whose size and name offsets it holds.
+        let err = unsafe {
+            ControlTraceW(
+                self.handle,
+                std::ptr::null(),
+                (&raw mut properties).cast(),
+                code,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return Err(crate::Error::from_win32(err));
+        }
+        Ok(SessionStatistics {
+            events_lost: properties.props.EventsLost,
+            buffers_written: properties.props.BuffersWritten,
+            log_buffers_lost: properties.props.LogBuffersLost,
+            real_time_buffers_lost: properties.props.RealTimeBuffersLost,
+        })
     }
 
     /// Enables the provider with GUID `provider_id` in this session, for events at or below
-    /// `level` (e.g. `0xFF` for all levels). No keyword filtering is applied.
+    /// `level` (e.g. `0xFF` for all levels) whose keyword has any of the bits in `keywords`.
+    ///
+    /// Events with no keyword are always included. If `keywords` is 0, so is every other event.
+    /// Enabling a provider again replaces its level and keywords.
     pub fn enable_provider(
         &self,
         provider_id: &windows_sys::core::GUID,
         level: u8,
+        keywords: u64,
     ) -> Result<(), crate::Error> {
         unsafe {
             let err = EnableTraceEx2(
-                self.0,
+                self.handle,
                 provider_id,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                 level,
+                keywords,
                 0,
                 0,
-                0,
-                core::ptr::null(),
+                std::ptr::null(),
             );
             if err != ERROR_SUCCESS {
                 Err(crate::Error::from_win32(err))
@@ -344,14 +426,14 @@ impl ControlTraceHandle {
     ) -> Result<(), crate::Error> {
         unsafe {
             let err = EnableTraceEx2(
-                self.0,
+                self.handle,
                 provider_id,
                 EVENT_CONTROL_CODE_DISABLE_PROVIDER,
                 0xFF,
                 0,
                 0,
                 0,
-                core::ptr::null(),
+                std::ptr::null(),
             );
             if err != ERROR_SUCCESS {
                 Err(crate::Error::from_win32(err))
@@ -389,7 +471,9 @@ mod tests {
     fn paged_pool_by_default() -> Result<(), crate::Error> {
         const test_name: &str = "EtwSession-Rust-Tests-Paged";
 
-        let _h = SessionBuilder::new_buffering_mode(test_name).start(true)?;
+        let _h = SessionBuilder::new_buffering_mode(test_name)
+            .replace_existing()
+            .start()?;
 
         assert_ne!(
             query_log_file_mode(test_name)? & EVENT_TRACE_USE_PAGED_MEMORY,
@@ -405,7 +489,8 @@ mod tests {
 
         let _h = SessionBuilder::new_buffering_mode(test_name)
             .nonpaged_pool()
-            .start(true)?;
+            .replace_existing()
+            .start()?;
 
         assert_eq!(
             query_log_file_mode(test_name)? & EVENT_TRACE_USE_PAGED_MEMORY,
@@ -428,7 +513,8 @@ mod tests {
                 maximum_file_size_in_kilobytes: 1024,
             },
         )
-        .start(true)?;
+        .replace_existing()
+        .start()?;
 
         assert_ne!(
             query_log_file_mode(test_name)? & EVENT_TRACE_FILE_MODE_CIRCULAR,

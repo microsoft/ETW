@@ -1,7 +1,5 @@
-// `no_std` (with `alloc`) unless the `std` feature is enabled.
-#![cfg_attr(not(any(feature = "std", test)), no_std)]
-
-extern crate alloc;
+//! Helpers for ETW (Event Tracing for Windows): control the sessions that collect events with
+//! [`controller`], and read the events with [`consumer`].
 
 pub mod consumer;
 pub mod controller;

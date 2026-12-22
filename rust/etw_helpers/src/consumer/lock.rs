@@ -1,11 +1,11 @@
-//! A mutex with a condition variable and deadlines, built only on `core` and Win32 APIs, so it
-//! works without `std`. Shared by the raw consumer and the ProcessTrace thread.
+//! A mutex with a condition variable that spins briefly before waiting, built on Win32 SRW locks.
+//! Shared by a trace's reader and the ProcessTrace thread.
 
-use core::cell::UnsafeCell;
-use core::marker::PhantomData;
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicI64, Ordering};
-use core::time::Duration;
+use std::cell::UnsafeCell;
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
@@ -72,14 +72,13 @@ const SPIN_LIMIT: u32 = 6;
 // Calls `attempt` until it returns `Some`, spinning with exponential backoff in between, and
 // gives up with `None` after `SPIN_LIMIT` doublings. Handing an event to another thread usually
 // takes well under a microsecond, while blocking costs a thread sleep and wake on each side.
-#[cfg(feature = "futures")]
 pub(crate) fn spin<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     for step in 0..=SPIN_LIMIT {
         if let Some(output) = attempt() {
             return Some(output);
         }
         for _ in 0..(1u32 << step) {
-            core::hint::spin_loop();
+            std::hint::spin_loop();
         }
     }
     None
@@ -181,7 +180,7 @@ impl<T> Guard<'_, T> {
             }
             unsafe { ReleaseSRWLockExclusive(srw) };
             for _ in 0..(1u32 << step) {
-                core::hint::spin_loop();
+                std::hint::spin_loop();
             }
             unsafe { AcquireSRWLockExclusive(srw) };
         }

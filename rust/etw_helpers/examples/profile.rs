@@ -1,6 +1,5 @@
-//! Profiling workload for the event consumers: writes a steady stream of events to real-time ETW
-//! sessions and consumes them with `EtwEventWaiterBorrowed` (lent events) and `EtwEventWaiter`
-//! (queued copies), running both blocking phases and (with the `futures` feature) async phases.
+//! Profiling workload: writes a steady stream of events to real-time ETW sessions and reads them with
+//! `Trace` (queued copies) and `BorrowedTrace` (lent events), with both blocking and async methods.
 //!
 //! ```powershell
 //! cargo run --release --example profile --features hotpath
@@ -12,29 +11,21 @@
 //!
 //! Needs rights to start ETW sessions (admin or Performance Log Users).
 
+use std::hint::black_box;
 use std::pin::Pin;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use etw_helpers::consumer::EtwEventWaiter;
-use etw_helpers::consumer::{
-    EventConsumer, EventIterator, EventOrTimeout, EventRecord, EventWaiter,
-};
-#[cfg(feature = "futures")]
-use etw_helpers::consumer::{EventIteratorAsync, EventWaiterAsync};
-use etw_helpers::controller::{ControlTraceHandle, FileMode, SessionBuilder};
+use etw_helpers::consumer::{EventRecord, Trace, TraceBuilder};
+use etw_helpers::controller::{ControlTraceHandle, SessionBuilder};
+use futures::executor::block_on;
 
 const EVENT_BUFFER_COUNT: usize = 64;
 // Real-time delivery of the first events can take a couple of seconds (buffer flush timer).
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 type Provider = Pin<Box<tracelogging_dynamic::Provider>>;
-
-// windows-sys GUIDs don't implement PartialEq.
-fn same_guid(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
-    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
-}
 
 fn env_or(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -47,14 +38,9 @@ fn event_count() -> usize {
     (env_or("PROFILE_SECONDS", 10) * env_or("PROFILE_EVENTS_PER_SECOND", 50_000)) as usize
 }
 
-fn start_session(
-    name: &str,
-) -> Result<(ControlTraceHandle, Provider, std::path::PathBuf), etw_helpers::Error> {
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
-    let file_path = std::path::Path::new(&target_dir).join(format!("profile_{name}.etl"));
-
+fn start_session(name: &str) -> Result<(ControlTraceHandle, Provider), etw_helpers::Error> {
     let provider = Box::pin(tracelogging_dynamic::Provider::new(
-        &format!("etw_helpers_profile_{name}"),
+        "etw_helpers_profile",
         &tracelogging_dynamic::Provider::options(),
     ));
     unsafe {
@@ -62,16 +48,12 @@ fn start_session(
     }
     let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
 
-    let session = SessionBuilder::new_file_mode(
-        &format!("EtwConsumer-Rust-Profile-{name}"),
-        &file_path.to_string_lossy(),
-        FileMode::Sequential,
-    )
-    .buffer_size_kb(512)
-    .buffer_counts(32, 64)
-    .realtime_event_delivery()
-    .start(true)?;
-    session.enable_provider(&provider_guid, 0xFF)?;
+    let session = SessionBuilder::new_realtime_mode(name)
+        .buffer_size_kb(512)
+        .buffer_counts(32, 64)
+        .replace_existing()
+        .start()?;
+    session.enable_provider(&provider_guid, 0xFF, 0)?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !provider.enabled(tracelogging::Level::LogAlways, 0) {
@@ -79,18 +61,18 @@ fn start_session(
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    Ok((session, provider, file_path))
+    Ok((session, provider))
 }
 
-// Writes `count` events at a steady rate, then stops the session once the consumer reports
-// it is done (or `TIMEOUT` later, since real-time delivery can drop events), which ends
-// ProcessTrace and so unblocks a consumer still waiting for events.
+// Writes `count` events at a steady rate, then stops the session once the reader is done (or
+// `TIMEOUT` later, since real-time delivery can drop events), which ends the trace and so unblocks a
+// reader still waiting for events. Returns how many events the session lost.
 fn spawn_writer(
     provider: Provider,
     session: ControlTraceHandle,
     count: usize,
     done_rx: mpsc::Receiver<()>,
-) -> JoinHandle<()> {
+) -> JoinHandle<Result<u32, etw_helpers::Error>> {
     let rate = env_or("PROFILE_EVENTS_PER_SECOND", 50_000) as f64;
     std::thread::spawn(move || {
         let mut eb = tracelogging_dynamic::EventBuilder::new();
@@ -115,155 +97,68 @@ fn spawn_writer(
         }
 
         let _ = done_rx.recv_timeout(TIMEOUT);
-        drop(session);
+        Ok(session.stop()?.events_lost)
     })
 }
 
-fn run_sync<W>(name: &str, waiter: W) -> Result<usize, etw_helpers::Error>
-where
-    W: EventConsumer + EventWaiter + 'static + for<'a> EventIterator<Item<'a> = EventRecord<'a>>,
-{
-    let count = event_count();
-    let (session, provider, file_path) = start_session(name)?;
-    let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
-
-    let session_name = format!("EtwConsumer-Rust-Profile-{name}");
-    let mut waiter = EventConsumer::from_session(&session_name, waiter)?;
-
-    let (done_tx, done_rx) = mpsc::channel();
-    let writer = spawn_writer(provider, session, count, done_rx);
-
-    let mut received = 0;
-
-    // Half the events through the lending iterator...
-    while received < count / 2 {
-        let Some(evt) = waiter.next() else { break };
-        if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {
-            received += 1;
-            std::hint::black_box(evt.into_owned());
-        }
+// Alternates between keeping and serializing events.
+fn handle(evt: EventRecord<'_>, index: usize) {
+    if index.is_multiple_of(2) {
+        black_box(evt.into_owned());
+    } else {
+        black_box(EventRecord::from_serialized(evt.serialize()).ok());
     }
-
-    // ...and half through the closure API.
-    while received < count {
-        let mut ours = false;
-        let mut timed_out = false;
-        let result = waiter.wait_for_single_event_timeout(TIMEOUT, |evt| {
-            match evt {
-                EventOrTimeout::Event(evt) => {
-                    ours = same_guid(&evt.get_event_header().ProviderId, &provider_guid);
-                    if ours {
-                        std::hint::black_box(EventRecord::from_serialized(evt.serialize()).ok());
-                    }
-                }
-                EventOrTimeout::Timeout => timed_out = true,
-            }
-            true
-        });
-        if result.is_err() || timed_out {
-            break;
-        }
-        received += ours as usize;
-    }
-
-    let _ = done_tx.send(());
-    let _ = waiter.stop_and_wait();
-    writer.join().expect("writer thread panicked");
-    let _ = std::fs::remove_file(file_path);
-
-    Ok(received)
 }
 
-#[cfg(feature = "futures")]
-async fn run_async<W>(name: &str, waiter: W) -> Result<usize, etw_helpers::Error>
-where
-    W: EventConsumer
-        + EventWaiterAsync
-        + 'static
-        + for<'a> EventIteratorAsync<Item<'a> = EventRecord<'a>>,
-{
+// Reads up to `$count` events, and evaluates to how many there were. A macro because `Trace` and
+// `BorrowedTrace` have the same methods, but no trait in common.
+macro_rules! read_events {
+    ($trace:expr, $count:expr, $next:ident $($await:tt)*) => {{
+        let mut trace = $trace?;
+        let mut received = 0;
+        while received < $count {
+            let Some(evt) = trace.$next()$($await)*? else {
+                break;
+            };
+            handle(evt, received);
+            received += 1;
+        }
+        trace.stop_and_wait()?;
+        Ok(received)
+    }};
+}
+
+fn run(
+    label: &str,
+    read: impl FnOnce(TraceBuilder, usize) -> Result<usize, etw_helpers::Error>,
+) -> Result<(), etw_helpers::Error> {
+    const SESSION_NAME: &str = "EtwConsumer-Rust-Profile";
     let count = event_count();
-    let (session, provider, file_path) = start_session(name)?;
-    let provider_guid = windows_sys::core::GUID::from_u128(provider.id().to_u128());
-
-    let session_name = format!("EtwConsumer-Rust-Profile-{name}");
-    let mut waiter = EventConsumer::from_session(&session_name, waiter)?;
-
+    let (session, provider) = start_session(SESSION_NAME)?;
     let (done_tx, done_rx) = mpsc::channel();
     let writer = spawn_writer(provider, session, count, done_rx);
 
-    let mut received = 0;
-
-    // Half through lending `next_async()`...
-    while received < count / 2 {
-        let Some(evt) = waiter.next_async().await else {
-            break;
-        };
-        if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {
-            received += 1;
-            std::hint::black_box(evt.into_owned());
-        }
-    }
-
-    // ...and half through the async closure API.
-    while received < count {
-        let mut timed_out = false;
-        let result = waiter
-            .wait_for_single_event_async_timeout(TIMEOUT, |evt| {
-                match evt {
-                    EventOrTimeout::Event(evt) => {
-                        if same_guid(&evt.get_event_header().ProviderId, &provider_guid) {
-                            received += 1;
-                            std::hint::black_box(
-                                EventRecord::from_serialized(evt.serialize()).ok(),
-                            );
-                        }
-                    }
-                    EventOrTimeout::Timeout => timed_out = true,
-                }
-                true
-            })
-            .await;
-        if result.is_err() || timed_out {
-            break;
-        }
-    }
+    let trace = Trace::open_session(SESSION_NAME).buffer_count(EVENT_BUFFER_COUNT);
+    let received = read(trace, count)?;
 
     let _ = done_tx.send(());
-    let _ = waiter.stop_and_wait();
-    writer.join().expect("writer thread panicked");
-    let _ = std::fs::remove_file(file_path);
-
-    Ok(received)
+    let lost = writer.join().expect("writer thread panicked")?;
+    println!("{label}: received {received} of {count} events ({lost} lost)");
+    Ok(())
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() -> Result<(), etw_helpers::Error> {
-    let count = event_count();
-    println!(
-        "sync  lent:  received {} of {count} events",
-        run_sync("SyncLent", EtwEventWaiter::new_borrowed_events())?
-    );
-    println!(
-        "sync  owned: received {} of {count} events",
-        run_sync("SyncOwned", EtwEventWaiter::new(EVENT_BUFFER_COUNT))?
-    );
-    #[cfg(feature = "futures")]
-    {
-        println!(
-            "async lent:  received {} of {count} events",
-            futures::executor::block_on(run_async(
-                "AsyncLent",
-                EtwEventWaiter::new_borrowed_events()
-            ))?
-        );
-        println!(
-            "async owned: received {} of {count} events",
-            futures::executor::block_on(run_async(
-                "AsyncOwned",
-                EtwEventWaiter::new(EVENT_BUFFER_COUNT)
-            ))?
-        );
-    }
-    Ok(())
+    run("sync  owned", |trace, count| {
+        read_events!(trace.start(), count, next)
+    })?;
+    run("sync  borrowed", |trace, count| {
+        read_events!(trace.start_borrowed(), count, next)
+    })?;
+    run("async owned", |trace, count| {
+        block_on(async { read_events!(trace.start(), count, next_async.await) })
+    })?;
+    run("async borrowed", |trace, count| {
+        block_on(async { read_events!(trace.start_borrowed(), count, next_async.await) })
+    })
 }

@@ -19,8 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build
         run: cargo build --verbose
-      - name: Build without std
-        # Only the raw consumer: the crate is `no_std` (with `alloc`) without the `std` feature
+      - name: Build without default features
         run: cargo build --verbose --no-default-features
       - name: Run tests
         run: cargo test --verbose

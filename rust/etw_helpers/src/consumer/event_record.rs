@@ -1,10 +1,12 @@
-use alloc::borrow::{Cow, ToOwned};
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use std::borrow::{Cow, ToOwned};
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use windows_sys::Win32::System::Diagnostics::Etw::{
     ETW_BUFFER_CONTEXT, EVENT_HEADER, EVENT_HEADER_EXTENDED_DATA_ITEM,
     EVENT_HEADER_FLAG_EXTENDED_INFO, EVENT_RECORD,
 };
+use windows_sys::core::GUID;
 
 /// An ETW event, either borrowed from the ETW callback, deep-copied into owned storage, or
 /// backed by validated serialized bytes (see [`EventRecord::from_serialized`]).
@@ -99,7 +101,7 @@ const SERIALIZED_HEADER_OFFSET: usize =
     SERIALIZED_BUFFER_CONTEXT_OFFSET + size_of::<ETW_BUFFER_CONTEXT>();
 const SERIALIZED_PREFIX_LEN: usize = SERIALIZED_HEADER_OFFSET + size_of::<EVENT_HEADER>();
 const SERIALIZED_HEADER_FLAGS_OFFSET: usize =
-    SERIALIZED_HEADER_OFFSET + core::mem::offset_of!(EVENT_HEADER, Flags);
+    SERIALIZED_HEADER_OFFSET + std::mem::offset_of!(EVENT_HEADER, Flags);
 const EXT_ITEM_HEADER_LEN: usize = 4 * size_of::<u16>();
 const EXT_ITEM_LINKAGE: u16 = 1;
 const EXT_ITEM_ALIGNMENT: usize = 8;
@@ -118,7 +120,7 @@ const _: () = assert!(size_of::<EventRecord<'_>>() <= 32);
 
 fn struct_bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: only used with the padding-free plain-data ETW structs asserted above
-    unsafe { core::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) }
+    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -177,17 +179,17 @@ unsafe fn write_serialized_raw(dst: *mut u8, evt: &EVENT_RECORD, total_len: usiz
     let mut pos = 0usize;
     unsafe {
         let size_bytes = size_u32.to_le_bytes();
-        core::ptr::copy_nonoverlapping(size_bytes.as_ptr(), dst.add(pos), size_of::<u32>());
+        std::ptr::copy_nonoverlapping(size_bytes.as_ptr(), dst.add(pos), size_of::<u32>());
         pos += size_of::<u32>();
 
-        core::ptr::copy_nonoverlapping(
+        std::ptr::copy_nonoverlapping(
             struct_bytes(&evt.BufferContext).as_ptr(),
             dst.add(pos),
             size_of::<ETW_BUFFER_CONTEXT>(),
         );
         pos += size_of::<ETW_BUFFER_CONTEXT>();
 
-        core::ptr::copy_nonoverlapping(
+        std::ptr::copy_nonoverlapping(
             struct_bytes(&header).as_ptr(),
             dst.add(pos),
             size_of::<EVENT_HEADER>(),
@@ -207,22 +209,22 @@ unsafe fn write_serialized_raw(dst: *mut u8, evt: &EVENT_RECORD, total_len: usiz
             item_hdr[2..4].copy_from_slice(&exdi.ExtType.to_le_bytes());
             item_hdr[4..6].copy_from_slice(&flags.to_le_bytes());
             item_hdr[6..8].copy_from_slice(&data_size.to_le_bytes());
-            core::ptr::copy_nonoverlapping(item_hdr.as_ptr(), dst.add(pos), EXT_ITEM_HEADER_LEN);
+            std::ptr::copy_nonoverlapping(item_hdr.as_ptr(), dst.add(pos), EXT_ITEM_HEADER_LEN);
             pos += EXT_ITEM_HEADER_LEN;
 
             if !item_data.is_empty() {
-                core::ptr::copy_nonoverlapping(item_data.as_ptr(), dst.add(pos), item_data.len());
+                std::ptr::copy_nonoverlapping(item_data.as_ptr(), dst.add(pos), item_data.len());
                 pos += item_data.len();
             }
             let pad = padded_ext_data_len(item_data.len()) - item_data.len();
             if pad != 0 {
-                core::ptr::write_bytes(dst.add(pos), 0, pad);
+                std::ptr::write_bytes(dst.add(pos), 0, pad);
                 pos += pad;
             }
         }
 
         if !user_data.is_empty() {
-            core::ptr::copy_nonoverlapping(user_data.as_ptr(), dst.add(pos), user_data.len());
+            std::ptr::copy_nonoverlapping(user_data.as_ptr(), dst.add(pos), user_data.len());
             pos += user_data.len();
         }
     }
@@ -276,13 +278,13 @@ fn parse_serialized(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 fn serialized_event_header(bytes: &[u8]) -> EVENT_HEADER {
     let header = &bytes[SERIALIZED_HEADER_OFFSET..SERIALIZED_PREFIX_LEN];
     // SAFETY: the slice is exactly size_of::<EVENT_HEADER>() bytes, and any bit pattern is valid
-    unsafe { core::ptr::read_unaligned(header.as_ptr() as *const EVENT_HEADER) }
+    unsafe { std::ptr::read_unaligned(header.as_ptr() as *const EVENT_HEADER) }
 }
 
 fn serialized_buffer_context(bytes: &[u8]) -> ETW_BUFFER_CONTEXT {
     let context = &bytes[SERIALIZED_BUFFER_CONTEXT_OFFSET..SERIALIZED_HEADER_OFFSET];
     // SAFETY: the slice is exactly size_of::<ETW_BUFFER_CONTEXT>() bytes, and any bit pattern is valid
-    unsafe { core::ptr::read_unaligned(context.as_ptr() as *const ETW_BUFFER_CONTEXT) }
+    unsafe { std::ptr::read_unaligned(context.as_ptr() as *const ETW_BUFFER_CONTEXT) }
 }
 
 impl<'a> EventRecord<'a> {
@@ -315,10 +317,6 @@ impl<'a> EventRecord<'a> {
         }
     }
 
-    pub(crate) fn from_owned(evt: EventRecordOwned) -> EventRecord<'static> {
-        EventRecord(EventRecordInner::Owned(evt))
-    }
-
     /// Returns `true` if this event holds a deep-copied owned buffer.
     pub fn is_owned(&self) -> bool {
         matches!(self.0, EventRecordInner::Owned(_))
@@ -334,9 +332,9 @@ impl<'a> EventRecord<'a> {
         matches!(self.0, EventRecordInner::Serialized(_))
     }
 
-    /// Returns the underlying `EVENT_RECORD` reference if this event borrows one, as events from
-    /// [`EtwEventWaiter::new_borrowed_events`](crate::consumer::EtwEventWaiter::new_borrowed_events)
-    /// do. Owned and serialized events don't.
+    /// Returns the underlying `EVENT_RECORD` reference if this event borrows one, as events from a
+    /// [`BorrowedTrace`](crate::consumer::BorrowedTrace) or in an
+    /// [`EventProcessor`](crate::consumer::EventProcessor) do. Owned and serialized events don't.
     pub fn as_raw(&self) -> Option<&'a EVENT_RECORD> {
         match &self.0 {
             EventRecordInner::Raw(evt) => Some(evt),
@@ -362,8 +360,75 @@ impl<'a> EventRecord<'a> {
         }
     }
 
-    /// Returns the event header (provider, descriptor, timestamp, process/thread IDs, ...).
-    pub fn get_event_header(&self) -> Cow<'_, EVENT_HEADER> {
+    /// The provider that wrote the event.
+    pub fn provider_id(&self) -> GUID {
+        self.event_header().ProviderId
+    }
+
+    /// The event's ID, which identifies it among its provider's manifest-based events. Always 0 for
+    /// TraceLogging events.
+    pub fn id(&self) -> u16 {
+        self.event_header().EventDescriptor.Id
+    }
+
+    /// The version of the event's definition.
+    pub fn version(&self) -> u8 {
+        self.event_header().EventDescriptor.Version
+    }
+
+    /// The event's severity or verbosity: lower levels are more severe.
+    pub fn level(&self) -> u8 {
+        self.event_header().EventDescriptor.Level
+    }
+
+    /// The step in an operation that the event represents, such as start or stop.
+    pub fn opcode(&self) -> u8 {
+        self.event_header().EventDescriptor.Opcode
+    }
+
+    /// The provider-defined task that the event belongs to.
+    pub fn task(&self) -> u16 {
+        self.event_header().EventDescriptor.Task
+    }
+
+    /// The bitmask of provider-defined categories that the event belongs to.
+    pub fn keyword(&self) -> u64 {
+        self.event_header().EventDescriptor.Keyword
+    }
+
+    /// The process that wrote the event.
+    pub fn process_id(&self) -> u32 {
+        self.event_header().ProcessId
+    }
+
+    /// The thread that wrote the event.
+    pub fn thread_id(&self) -> u32 {
+        self.event_header().ThreadId
+    }
+
+    /// The activity that the event is part of; zero if none.
+    pub fn activity_id(&self) -> GUID {
+        self.event_header().ActivityId
+    }
+
+    /// When the event was written.
+    ///
+    /// Not meaningful for an event from a trace you opened yourself with
+    /// `PROCESS_TRACE_MODE_RAW_TIMESTAMP`; use `event_header().TimeStamp` instead.
+    pub fn timestamp(&self) -> SystemTime {
+        // `TimeStamp` is a FILETIME: 100 ns intervals since 1601.
+        const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+        let duration =
+            |ticks: u64| Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+        let filetime = self.event_header().TimeStamp.max(0) as u64;
+        match filetime.checked_sub(UNIX_EPOCH_FILETIME) {
+            Some(since_epoch) => UNIX_EPOCH + duration(since_epoch),
+            None => UNIX_EPOCH - duration(UNIX_EPOCH_FILETIME - filetime),
+        }
+    }
+
+    /// Returns the whole event header.
+    pub fn event_header(&self) -> Cow<'_, EVENT_HEADER> {
         match &self.0 {
             EventRecordInner::Owned(evt) => Cow::Borrowed(evt.event_header()),
             EventRecordInner::Raw(evt) => Cow::Borrowed(&evt.EventHeader),
@@ -372,7 +437,7 @@ impl<'a> EventRecord<'a> {
     }
 
     /// Returns the buffer context (processor number and logger ID).
-    pub fn get_buffer_context(&self) -> Cow<'_, ETW_BUFFER_CONTEXT> {
+    pub fn buffer_context(&self) -> Cow<'_, ETW_BUFFER_CONTEXT> {
         match &self.0 {
             EventRecordInner::Owned(evt) => Cow::Borrowed(evt.buffer_context()),
             EventRecordInner::Raw(evt) => Cow::Borrowed(&evt.BufferContext),
@@ -411,7 +476,7 @@ impl<'a> EventRecord<'a> {
     }
 
     /// Returns the event's payload bytes.
-    pub fn get_user_data(&self) -> &[u8] {
+    pub fn user_data(&self) -> &[u8] {
         match &self.0 {
             EventRecordInner::Owned(evt) => evt.user_data(),
             EventRecordInner::Raw(evt) => unsafe {
@@ -423,7 +488,7 @@ impl<'a> EventRecord<'a> {
 
     /// Iterates over the event's extended data items (e.g. related activity ID, stack trace,
     /// TraceLogging schema).
-    pub fn get_extended_data_items(&self) -> impl Iterator<Item = ExtendedDataItem<'_>> {
+    pub fn extended_data_items(&self) -> impl Iterator<Item = ExtendedDataItem<'_>> {
         self.extended_data_item_iter()
     }
 
@@ -491,6 +556,41 @@ impl<'a> EventRecord<'a> {
     }
 }
 
+/// Summarizes the event, without its payload.
+impl fmt::Debug for EventRecord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventRecord")
+            .field("provider_id", &DebugGuid(self.provider_id()))
+            .field("id", &self.id())
+            .field("version", &self.version())
+            .field("level", &self.level())
+            .field("opcode", &self.opcode())
+            .field("task", &self.task())
+            .field("keyword", &format_args!("{:#x}", self.keyword()))
+            .field("process_id", &self.process_id())
+            .field("thread_id", &self.thread_id())
+            .field("timestamp", &self.event_header().TimeStamp)
+            .field("user_data_len", &self.user_data().len())
+            .finish_non_exhaustive()
+    }
+}
+
+// windows-sys GUIDs don't implement `Debug`.
+struct DebugGuid(GUID);
+
+impl fmt::Debug for DebugGuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let GUID {
+            data1,
+            data2,
+            data3,
+            data4: [a, b, node @ ..],
+        } = self.0;
+        write!(f, "{data1:08x}-{data2:04x}-{data3:04x}-{a:02x}{b:02x}-")?;
+        node.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
 impl<'a> ToOwned for EventRecord<'a> {
     type Owned = EventRecord<'a>;
 
@@ -512,7 +612,7 @@ impl EventRecordOwned {
             write_serialized_raw(dst, evt, total_len);
             let tail_pad = word_count * size_of::<u64>() - total_len;
             if tail_pad != 0 {
-                core::ptr::write_bytes(dst.add(total_len), 0, tail_pad);
+                std::ptr::write_bytes(dst.add(total_len), 0, tail_pad);
             }
             EventRecordOwned {
                 words: words.assume_init(),
@@ -524,7 +624,7 @@ impl EventRecordOwned {
 
     fn as_bytes(&self) -> &[u8] {
         // SAFETY: `len <= words.len() * size_of::<u64>()` and all bytes in `words` are initialized.
-        unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len as usize) }
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len as usize) }
     }
 
     fn event_header(&self) -> &EVENT_HEADER {
@@ -563,11 +663,11 @@ unsafe fn raw_slice<'s, T>(ptr: *const T, len: usize) -> &'s [T] {
     if len == 0 || ptr.is_null() {
         &[]
     } else {
-        unsafe { core::slice::from_raw_parts(ptr, len) }
+        unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 }
 
-/// Iterator returned by [`EventRecord::get_extended_data_items`].
+/// Iterator returned by [`EventRecord::extended_data_items`].
 pub struct ExtendedDataItemIterator<'a, 'evt> {
     evt: &'a EventRecord<'evt>,
     // Raw: index of the next item
@@ -577,6 +677,7 @@ pub struct ExtendedDataItemIterator<'a, 'evt> {
 }
 
 /// An extended data item attached to an event.
+#[derive(Clone, Copy, Debug)]
 pub struct ExtendedDataItem<'a> {
     /// The `EVENT_HEADER_EXT_TYPE_*` value.
     pub ext_type: u16,
@@ -647,8 +748,6 @@ impl<'a, 'evt> ExtendedDataItemIterator<'a, 'evt> {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::core::GUID;
-
     use super::*;
 
     fn ext_item(
@@ -692,17 +791,17 @@ mod tests {
 
     fn assert_same_event(a: &EventRecord, b: &EventRecord) {
         assert_eq!(
-            struct_bytes(&*a.get_event_header()),
-            struct_bytes(&*b.get_event_header())
+            struct_bytes(&*a.event_header()),
+            struct_bytes(&*b.event_header())
         );
         assert_eq!(
-            struct_bytes(&*a.get_buffer_context()),
-            struct_bytes(&*b.get_buffer_context())
+            struct_bytes(&*a.buffer_context()),
+            struct_bytes(&*b.buffer_context())
         );
-        assert_eq!(a.get_user_data(), b.get_user_data());
+        assert_eq!(a.user_data(), b.user_data());
         let items = |evt: &EventRecord| {
             let mut iter = evt.extended_data_item_iter();
-            core::iter::from_fn(|| iter.next_with_reserved1())
+            std::iter::from_fn(|| iter.next_with_reserved1())
                 .map(|(reserved1, i)| (reserved1, i.ext_type, i.flags, i.data.to_vec()))
                 .collect::<Vec<_>>()
         };
@@ -745,13 +844,13 @@ mod tests {
         assert_same_event(&raw, &serialized);
         assert_eq!(
             serialized
-                .get_extended_data_items()
+                .extended_data_items()
                 .map(|i| i.flags)
                 .collect::<Vec<_>>(),
             [1, 0]
         );
         assert_eq!(
-            serialized.get_event_header().EventDescriptor.Keyword,
+            serialized.event_header().EventDescriptor.Keyword,
             0x8000_0000_0000_0001
         );
         assert_eq!(serialized.serialize(), bytes);
@@ -771,10 +870,39 @@ mod tests {
 
         let serialized = EventRecord::from_serialized(bytes)?;
         assert_same_event(&raw, &serialized);
-        assert_eq!(serialized.get_extended_data_items().count(), 0);
-        assert!(serialized.get_user_data().is_empty());
+        assert_eq!(serialized.extended_data_items().count(), 0);
+        assert!(serialized.user_data().is_empty());
 
         Ok(())
+    }
+
+    #[test]
+    fn timestamp_converts_any_filetime() {
+        let timestamp = |filetime| {
+            let mut record = raw_record(&mut [], &mut []);
+            record.EventHeader.TimeStamp = filetime;
+            unsafe { EventRecord::from_ref(&record) }.timestamp()
+        };
+        // 2009-07-25 23:00:00.1234567 UTC
+        assert_eq!(
+            timestamp(128_930_364_001_234_567),
+            UNIX_EPOCH + Duration::new(1_248_562_800, 123_456_700)
+        );
+        let start_of_1601 = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+        assert_eq!(timestamp(0), start_of_1601);
+        // Serialized events can contain anything, which mustn't panic.
+        assert_eq!(timestamp(i64::MIN), start_of_1601);
+        assert!(timestamp(i64::MAX) > UNIX_EPOCH);
+    }
+
+    #[test]
+    fn debug_formats_provider_id() {
+        let record = raw_record(&mut [], &mut []);
+        let debug = format!("{:?}", unsafe { EventRecord::from_ref(&record) });
+        assert!(
+            debug.contains("provider_id: 01234567-89ab-cdef-0123-456789abcdef, id: 5,"),
+            "{debug}"
+        );
     }
 
     #[test]
@@ -811,9 +939,8 @@ mod tests {
             missing_item,
             too_much_user_data,
         ] {
-            let err = EventRecord::from_serialized(malformed)
-                .err()
-                .expect("malformed bytes were accepted");
+            let err =
+                EventRecord::from_serialized(malformed).expect_err("malformed bytes were accepted");
             assert_eq!(err.code(), crate::error::E_INVALID_DATA);
         }
     }
@@ -824,11 +951,11 @@ mod tests {
 
         // Null ExtendedData pointer with non-zero count must not UB or panic.
         let mut record = raw_record(&mut [], &mut user_data);
-        record.ExtendedData = core::ptr::null_mut();
+        record.ExtendedData = std::ptr::null_mut();
         record.ExtendedDataCount = 2;
         let raw = unsafe { EventRecord::from_ref(&record) };
-        assert_eq!(raw.get_extended_data_items().count(), 0);
-        assert_eq!(raw.to_owned().get_user_data(), &user_data);
+        assert_eq!(raw.extended_data_items().count(), 0);
+        assert_eq!(raw.to_owned().user_data(), &user_data);
 
         // Null item DataPtr with non-zero DataSize must not corrupt user_data_offset.
         let mut ext = [EVENT_HEADER_EXTENDED_DATA_ITEM {
@@ -839,10 +966,10 @@ mod tests {
         }];
         let record = raw_record(&mut ext, &mut user_data);
         let owned = unsafe { EventRecord::from_ref(&record) }.into_owned();
-        let items: Vec<_> = owned.get_extended_data_items().collect();
+        let items: Vec<_> = owned.extended_data_items().collect();
         assert_eq!(items.len(), 1);
         assert!(items[0].data.is_empty());
-        assert_eq!(owned.get_user_data(), &user_data);
+        assert_eq!(owned.user_data(), &user_data);
     }
 
     #[test]
@@ -852,10 +979,10 @@ mod tests {
             let record = raw_record(&mut [], &mut user_data);
             let raw = unsafe { EventRecord::from_ref(&record) };
             // `ToOwned` trait impl still works alongside the inherent `'static`-returning method.
-            let via_trait = alloc::borrow::ToOwned::to_owned(&raw);
-            assert_eq!(via_trait.get_user_data(), &[1, 2, 3]);
+            let via_trait = std::borrow::ToOwned::to_owned(&raw);
+            assert_eq!(via_trait.user_data(), &[1, 2, 3]);
             raw.to_owned()
         };
-        assert_eq!(owned.get_user_data(), &[1, 2, 3]);
+        assert_eq!(owned.user_data(), &[1, 2, 3]);
     }
 }
