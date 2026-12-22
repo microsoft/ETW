@@ -358,9 +358,9 @@ async fn next_async() -> TestResult {
     let mut borrowed = Trace::open_file(&file_name).start_borrowed()?;
     let mut keywords = Vec::new();
     while let Some(evt) = borrowed.next_async().await? {
-        let serialized = EventRecord::from_serialized(evt.serialize())?;
-        assert_eq!(serialized.user_data(), evt.user_data());
-        keywords.extend(our_keyword(&serialized, &provider_id));
+        let copy = EventRecord::from_serialized(&evt.to_serialized())?;
+        assert_eq!(copy.user_data(), evt.user_data());
+        keywords.extend(our_keyword(&copy, &provider_id));
     }
     assert_eq!(keywords, [1, 2, 3]);
 

@@ -29,7 +29,7 @@ fn main() -> Result<(), etw_helpers::Error> {
 - **Reading events** (`etw_helpers::consumer`): `Trace::open_file` / `Trace::open_session` read a `.etl` file or a
   real-time session on a background thread, with blocking and async methods to get its events.
 - **Event records**: `EventRecord` has accessors for the event's provider, ID, timestamp and so on, its payload and its
-  extended data items. `serialize()` / `EventRecord::from_serialized()` convert it to and from bytes in the
+  extended data items. `to_serialized()` / `EventRecord::from_serialized()` convert it to and from bytes in the
   `TDH_SERIALIZED_EVENT_RECORD` format used by `TdhEx1SerializeEventRecord`.
 - **Session control** (`etw_helpers::controller`): start sessions with `SessionBuilder` (real-time, log file or in-memory
   buffering), attach to running ones with `get_existing_session`, enable and disable providers, and get statistics such

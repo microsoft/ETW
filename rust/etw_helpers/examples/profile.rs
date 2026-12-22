@@ -106,7 +106,7 @@ fn handle(evt: EventRecord<'_>, index: usize) {
     if index.is_multiple_of(2) {
         black_box(evt.into_owned());
     } else {
-        black_box(EventRecord::from_serialized(evt.serialize()).ok());
+        black_box(EventRecord::from_serialized(&evt.to_serialized()).ok());
     }
 }
 
