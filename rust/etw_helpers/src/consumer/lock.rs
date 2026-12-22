@@ -4,24 +4,23 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicI64, Ordering};
 use core::time::Duration;
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     AcquireSRWLockExclusive, CONDITION_VARIABLE, CONDITION_VARIABLE_INIT, INFINITE,
     ReleaseSRWLockExclusive, SRWLOCK, SRWLOCK_INIT, SleepConditionVariableSRW,
-    WakeAllConditionVariable,
+    WakeAllConditionVariable, WakeConditionVariable,
 };
 
 // A point on the QueryPerformanceCounter clock. `None` never arrives.
 #[derive(Clone, Copy)]
-pub(crate) struct Deadline(Option<i64>);
+struct Deadline(Option<i64>);
 
 impl Deadline {
-    pub(crate) const NEVER: Deadline = Deadline(None);
-
     // A timeout too large to represent never expires.
-    pub(crate) fn after(timeout: Option<Duration>) -> Self {
+    fn after(timeout: Option<Duration>) -> Self {
         Deadline(timeout.and_then(|timeout| {
             let ticks = timeout
                 .as_nanos()
@@ -52,9 +51,17 @@ fn qpc_now() -> i64 {
     count
 }
 
+// QPC frequency is fixed at system boot on Windows, so caching it avoids repeated Win32 calls.
+static QPC_FREQ: AtomicI64 = AtomicI64::new(0);
+
 fn qpc_frequency() -> i64 {
+    let cached = QPC_FREQ.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     let mut frequency = 1;
     let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    QPC_FREQ.store(frequency, Ordering::Relaxed);
     frequency
 }
 
@@ -84,10 +91,14 @@ pub(crate) fn spin<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
 pub(crate) struct Lock<T> {
     srw: UnsafeCell<SRWLOCK>,
     cv: UnsafeCell<CONDITION_VARIABLE>,
+    // Number of threads currently parked in `SleepConditionVariableSRW`; accessed only while
+    // holding `srw` exclusively so notifications can skip Win32 wake calls when nobody is asleep.
+    waiters: UnsafeCell<u32>,
     data: UnsafeCell<T>,
 }
 
-// SAFETY: `data` is only accessed through a `Guard`, which holds the SRW lock exclusively.
+// SAFETY: `data` and `waiters` are only accessed through a `Guard`, which holds the SRW lock
+// exclusively.
 unsafe impl<T: Send> Send for Lock<T> {}
 unsafe impl<T: Send> Sync for Lock<T> {}
 
@@ -96,6 +107,7 @@ impl<T> Lock<T> {
         Lock {
             srw: UnsafeCell::new(SRWLOCK_INIT),
             cv: UnsafeCell::new(CONDITION_VARIABLE_INIT),
+            waiters: UnsafeCell::new(0),
             data: UnsafeCell::new(data),
         }
     }
@@ -107,11 +119,6 @@ impl<T> Lock<T> {
             _not_send: PhantomData,
         }
     }
-
-    // Wakes every thread waiting in `Guard::wait_while`.
-    pub(crate) fn notify_all(&self) {
-        unsafe { WakeAllConditionVariable(self.cv.get()) };
-    }
 }
 
 pub(crate) struct Guard<'a, T> {
@@ -120,16 +127,53 @@ pub(crate) struct Guard<'a, T> {
     _not_send: PhantomData<*const ()>,
 }
 
+struct WaiterGuard<'a>(&'a UnsafeCell<u32>);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { *self.0.get() -= 1 };
+    }
+}
+
 impl<T> Guard<'_, T> {
-    // Releases the lock and waits (for a notification, or until `deadline`) while `condition`
-    // holds. Callers check the state afterwards to tell whether the deadline passed.
+    // Wakes one thread parked in `wait_while`, if any, while keeping the lock held.
+    pub(crate) fn notify_one(&self) {
+        if unsafe { *self.lock.waiters.get() > 0 } {
+            unsafe { WakeConditionVariable(self.lock.cv.get()) };
+        }
+    }
+
+    // Releases the lock, then wakes one thread parked in `wait_while` if any were asleep.
+    // Unlocking first avoids waking a thread straight into an SRW lock collision.
+    pub(crate) fn unlock_and_notify_one(self) {
+        let lock = self.lock;
+        let has_waiters = unsafe { *lock.waiters.get() > 0 };
+        drop(self);
+        if has_waiters {
+            unsafe { WakeConditionVariable(lock.cv.get()) };
+        }
+    }
+
+    // Releases the lock, then wakes every thread parked in `wait_while` if any were asleep.
+    pub(crate) fn unlock_and_notify_all(self) {
+        let lock = self.lock;
+        let has_waiters = unsafe { *lock.waiters.get() > 0 };
+        drop(self);
+        if has_waiters {
+            unsafe { WakeAllConditionVariable(lock.cv.get()) };
+        }
+    }
+
+    // Releases the lock and waits (for a notification, or until `timeout` elapses) while
+    // `condition` holds. Callers check the state afterwards to tell whether the timeout elapsed.
     pub(crate) fn wait_while(
         &mut self,
-        deadline: Deadline,
+        timeout: Option<Duration>,
         mut condition: impl FnMut(&mut T) -> bool,
     ) {
         // First spin briefly with the lock released, like `spin`, since sleeping on the
-        // condition variable costs a wake on each side.
+        // condition variable costs a wake on each side. Computing any deadline is deferred until
+        // after the spin phase so fast handoffs avoid QPC calls entirely.
         let srw = self.lock.srw.get();
         for step in 0..=SPIN_LIMIT {
             if !condition(&mut **self) {
@@ -142,7 +186,14 @@ impl<T> Guard<'_, T> {
             unsafe { AcquireSRWLockExclusive(srw) };
         }
 
-        while condition(&mut **self) {
+        if !condition(&mut **self) || timeout == Some(Duration::ZERO) {
+            return;
+        }
+
+        let deadline = Deadline::after(timeout);
+        unsafe { *self.lock.waiters.get() += 1 };
+        let _waiter = WaiterGuard(&self.lock.waiters);
+        loop {
             let Some(ms) = deadline.remaining_ms() else {
                 return;
             };
@@ -150,6 +201,9 @@ impl<T> Guard<'_, T> {
             let _ = unsafe {
                 SleepConditionVariableSRW(self.lock.cv.get(), self.lock.srw.get(), ms, 0)
             };
+            if !condition(&mut **self) {
+                return;
+            }
         }
     }
 }

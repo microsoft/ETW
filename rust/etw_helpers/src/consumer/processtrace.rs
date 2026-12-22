@@ -88,8 +88,7 @@ where
         hotpath::measure(impl_type = "CallbackThreadData")
     )]
     fn inner_callback(&self, event_record: &EVENT_RECORD) -> Result<(), crate::Error> {
-        let stop = self.shared_data.stop_callbacks.load(Ordering::Acquire);
-        if stop {
+        if self.shared_data.stop_callbacks.load(Ordering::Relaxed) {
             Ok(())
         } else {
             <C as EventProcessor>::on_event_raw(&self.processor, event_record)
@@ -222,7 +221,7 @@ where
             return 1;
         }
         let ctx = unsafe { &*ctx };
-        u32::from(!ctx.shared_data.stop_callbacks.load(Ordering::Acquire))
+        u32::from(!ctx.shared_data.stop_callbacks.load(Ordering::Relaxed))
     }
 
     // This function is a member of ProcessTraceHandle because it needs to know type `C`
@@ -298,8 +297,9 @@ where
 
             // Recorded before the processor is dropped, so it's available once a consumer sees
             // the trace end.
-            *shared_data.result.lock() = Some(crate::Error::from_win32(err).code());
-            shared_data.result.notify_all();
+            let mut result = shared_data.result.lock();
+            *result = Some(crate::Error::from_win32(err).code());
+            result.unlock_and_notify_all();
             callback_data.process_trace_complete(crate::Error::from_win32(err));
 
             if err != ERROR_SUCCESS {
@@ -343,9 +343,7 @@ impl ProcessTraceThread {
         timeout: core::time::Duration,
     ) -> Option<windows_sys::core::HRESULT> {
         let mut result = self.inner.result.lock();
-        result.wait_while(crate::consumer::lock::Deadline::after(Some(timeout)), |r| {
-            r.is_none()
-        });
+        result.wait_while(Some(timeout), |r| r.is_none());
         *result
     }
 

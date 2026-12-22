@@ -21,14 +21,15 @@ enum EventRecordInner<'a> {
 }
 
 /// A deep copy of an ETW event that does not borrow from the ETW callback.
+///
+/// Stored as a single 8-byte-aligned allocation in `TDH_SERIALIZED_EVENT_RECORD` layout so
+/// `EVENT_HEADER` (at offset 8) and `ETW_BUFFER_CONTEXT` (at offset 4) can be borrowed directly
+/// without copying, `EventRecord` stays small (32 bytes), and `serialize()` is a single `memcpy`.
 #[derive(Clone)]
 pub(crate) struct EventRecordOwned {
-    event_header: EVENT_HEADER,
-    buffer_context: ETW_BUFFER_CONTEXT,
-    // A single allocation holding the extended data items, in the same layout as the serialized
-    // format's item region (see `parse_serialized`), followed by the user data.
-    data: Box<[u8]>,
-    user_data_offset: usize,
+    words: Box<[u64]>,
+    len: u32,
+    user_data_offset: u32,
 }
 
 /// An event in the `TDH_SERIALIZED_EVENT_RECORD` format (see [`EventRecord::serialize`]).
@@ -39,7 +40,7 @@ pub(crate) struct EventRecordOwned {
 pub(crate) struct EventRecordSerialized {
     bytes: Vec<u8>,
     // Where the user data starts; the extended data items run from SERIALIZED_PREFIX_LEN to here.
-    user_data_offset: usize,
+    user_data_offset: u32,
 }
 
 impl EventRecordSerialized {
@@ -60,11 +61,11 @@ impl EventRecordSerialized {
     }
 
     fn extended_data_items(&self) -> &[u8] {
-        &self.bytes[SERIALIZED_PREFIX_LEN..self.user_data_offset]
+        &self.bytes[SERIALIZED_PREFIX_LEN..self.user_data_offset as usize]
     }
 
     fn user_data(&self) -> &[u8] {
-        &self.bytes[self.user_data_offset..]
+        &self.bytes[self.user_data_offset as usize..]
     }
 }
 
@@ -89,14 +90,23 @@ const SERIALIZED_BUFFER_CONTEXT_OFFSET: usize = size_of::<u32>();
 const SERIALIZED_HEADER_OFFSET: usize =
     SERIALIZED_BUFFER_CONTEXT_OFFSET + size_of::<ETW_BUFFER_CONTEXT>();
 const SERIALIZED_PREFIX_LEN: usize = SERIALIZED_HEADER_OFFSET + size_of::<EVENT_HEADER>();
+const SERIALIZED_HEADER_FLAGS_OFFSET: usize =
+    SERIALIZED_HEADER_OFFSET + core::mem::offset_of!(EVENT_HEADER, Flags);
 const EXT_ITEM_HEADER_LEN: usize = 4 * size_of::<u16>();
 const EXT_ITEM_LINKAGE: u16 = 1;
 const EXT_ITEM_ALIGNMENT: usize = 8;
 
-// Copying these as bytes is only sound if they have no padding
+// Copying and borrowing these in-place inside an 8-byte-aligned buffer is only sound if they
+// have no padding and fit the offsets and alignments above.
 const _: () = assert!(size_of::<EVENT_HEADER>() == 80);
+const _: () = assert!(align_of::<EVENT_HEADER>() <= align_of::<u64>());
+const _: () = assert!(SERIALIZED_HEADER_OFFSET.is_multiple_of(align_of::<EVENT_HEADER>()));
 const _: () = assert!(size_of::<ETW_BUFFER_CONTEXT>() == 4);
+const _: () = assert!(align_of::<ETW_BUFFER_CONTEXT>() <= 4);
+const _: () =
+    assert!(SERIALIZED_BUFFER_CONTEXT_OFFSET.is_multiple_of(align_of::<ETW_BUFFER_CONTEXT>()));
 const _: () = assert!(SERIALIZED_PREFIX_LEN == 88);
+const _: () = assert!(size_of::<EventRecord<'_>>() <= 32);
 
 fn struct_bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: only used with the padding-free plain-data ETW structs asserted above
@@ -111,21 +121,104 @@ fn padded_ext_data_len(data_size: usize) -> usize {
     data_size.next_multiple_of(EXT_ITEM_ALIGNMENT)
 }
 
-// Appends an extended data item in the serialized layout: the first 8 bytes of
-// EVENT_HEADER_EXTENDED_DATA_ITEM, then the data zero-padded to a multiple of 8.
-fn push_ext_item(bytes: &mut Vec<u8>, reserved1: u16, ext_type: u16, flags: u16, data: &[u8]) {
-    // ETW limits extended data items to u16 sizes, so this only fails on a logic error
-    let data_size = u16::try_from(data.len()).expect("extended data item too large");
+// Computes `(total_len, user_data_offset)` for `evt` in `TDH_SERIALIZED_EVENT_RECORD` layout.
+// SAFETY: same buffer-validity contract as `EventRecord::from_ref`.
+unsafe fn serialized_raw_sizes(evt: &EVENT_RECORD) -> (usize, usize) {
+    let raw_exdi = unsafe {
+        raw_slice(
+            evt.ExtendedData as *const EVENT_HEADER_EXTENDED_DATA_ITEM,
+            evt.ExtendedDataCount as usize,
+        )
+    };
+    let user_data = unsafe { raw_slice(evt.UserData as *const u8, evt.UserDataLength as usize) };
+    let ext_len: usize = raw_exdi
+        .iter()
+        .map(|exdi| {
+            let data_len = if exdi.DataPtr == 0 {
+                0
+            } else {
+                exdi.DataSize as usize
+            };
+            EXT_ITEM_HEADER_LEN + padded_ext_data_len(data_len)
+        })
+        .sum();
+    let user_data_offset = SERIALIZED_PREFIX_LEN + ext_len;
+    (user_data_offset + user_data.len(), user_data_offset)
+}
 
-    bytes.extend_from_slice(&reserved1.to_le_bytes());
-    bytes.extend_from_slice(&ext_type.to_le_bytes());
-    bytes.extend_from_slice(&flags.to_le_bytes());
-    bytes.extend_from_slice(&data_size.to_le_bytes());
-    bytes.extend_from_slice(data);
-    bytes.resize(
-        bytes.len() + padded_ext_data_len(data.len()) - data.len(),
-        0,
-    );
+// Writes `evt` in `TDH_SERIALIZED_EVENT_RECORD` layout into `dst`.
+// SAFETY: `dst` must be valid for `total_len` writable bytes (from `serialized_raw_sizes(evt)`),
+// and `evt` must satisfy `EventRecord::from_ref`'s buffer-validity contract.
+unsafe fn write_serialized_raw(dst: *mut u8, evt: &EVENT_RECORD, total_len: usize) {
+    let raw_exdi = unsafe {
+        raw_slice(
+            evt.ExtendedData as *const EVENT_HEADER_EXTENDED_DATA_ITEM,
+            evt.ExtendedDataCount as usize,
+        )
+    };
+    let user_data = unsafe { raw_slice(evt.UserData as *const u8, evt.UserDataLength as usize) };
+
+    let size_u32 = u32::try_from(total_len).expect("event too large");
+    let mut header = evt.EventHeader;
+    if raw_exdi.is_empty() {
+        header.Flags &= !(EVENT_HEADER_FLAG_EXTENDED_INFO as u16);
+    } else {
+        header.Flags |= EVENT_HEADER_FLAG_EXTENDED_INFO as u16;
+    }
+
+    let mut pos = 0usize;
+    unsafe {
+        let size_bytes = size_u32.to_le_bytes();
+        core::ptr::copy_nonoverlapping(size_bytes.as_ptr(), dst.add(pos), size_of::<u32>());
+        pos += size_of::<u32>();
+
+        core::ptr::copy_nonoverlapping(
+            struct_bytes(&evt.BufferContext).as_ptr(),
+            dst.add(pos),
+            size_of::<ETW_BUFFER_CONTEXT>(),
+        );
+        pos += size_of::<ETW_BUFFER_CONTEXT>();
+
+        core::ptr::copy_nonoverlapping(
+            struct_bytes(&header).as_ptr(),
+            dst.add(pos),
+            size_of::<EVENT_HEADER>(),
+        );
+        pos += size_of::<EVENT_HEADER>();
+
+        for (i, exdi) in raw_exdi.iter().enumerate() {
+            let item_data = raw_slice(exdi.DataPtr as *const u8, exdi.DataSize as usize);
+            let data_size = u16::try_from(item_data.len()).expect("extended data item too large");
+            let flags = if i + 1 < raw_exdi.len() {
+                exdi.Anonymous._bitfield | EXT_ITEM_LINKAGE
+            } else {
+                exdi.Anonymous._bitfield & !EXT_ITEM_LINKAGE
+            };
+            let mut item_hdr = [0u8; EXT_ITEM_HEADER_LEN];
+            item_hdr[0..2].copy_from_slice(&exdi.Reserved1.to_le_bytes());
+            item_hdr[2..4].copy_from_slice(&exdi.ExtType.to_le_bytes());
+            item_hdr[4..6].copy_from_slice(&flags.to_le_bytes());
+            item_hdr[6..8].copy_from_slice(&data_size.to_le_bytes());
+            core::ptr::copy_nonoverlapping(item_hdr.as_ptr(), dst.add(pos), EXT_ITEM_HEADER_LEN);
+            pos += EXT_ITEM_HEADER_LEN;
+
+            if !item_data.is_empty() {
+                core::ptr::copy_nonoverlapping(item_data.as_ptr(), dst.add(pos), item_data.len());
+                pos += item_data.len();
+            }
+            let pad = padded_ext_data_len(item_data.len()) - item_data.len();
+            if pad != 0 {
+                core::ptr::write_bytes(dst.add(pos), 0, pad);
+                pos += pad;
+            }
+        }
+
+        if !user_data.is_empty() {
+            core::ptr::copy_nonoverlapping(user_data.as_ptr(), dst.add(pos), user_data.len());
+            pos += user_data.len();
+        }
+    }
+    debug_assert_eq!(pos, total_len);
 }
 
 /// Validates serialized bytes, returning the extended data item region and the user data.
@@ -139,9 +232,9 @@ fn parse_serialized(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
 
-    let header = serialized_event_header(bytes);
+    let header_flags = read_u16(bytes, SERIALIZED_HEADER_FLAGS_OFFSET);
     let mut ext_end = SERIALIZED_PREFIX_LEN;
-    if header.Flags & EVENT_HEADER_FLAG_EXTENDED_INFO as u16 != 0 {
+    if header_flags & EVENT_HEADER_FLAG_EXTENDED_INFO as u16 != 0 {
         let mut item_count = 0usize;
         loop {
             if bytes.len() - ext_end < EXT_ITEM_HEADER_LEN {
@@ -260,7 +353,7 @@ impl<'a> EventRecord<'a> {
     /// Returns the event header (provider, descriptor, timestamp, process/thread IDs, ...).
     pub fn get_event_header(&self) -> Cow<'_, EVENT_HEADER> {
         match &self.0 {
-            EventRecordInner::Owned(evt) => Cow::Borrowed(&evt.event_header),
+            EventRecordInner::Owned(evt) => Cow::Borrowed(evt.event_header()),
             EventRecordInner::Raw(evt) => Cow::Borrowed(&evt.EventHeader),
             EventRecordInner::Serialized(evt) => Cow::Owned(evt.event_header()),
         }
@@ -269,7 +362,7 @@ impl<'a> EventRecord<'a> {
     /// Returns the buffer context (processor number and logger ID).
     pub fn get_buffer_context(&self) -> Cow<'_, ETW_BUFFER_CONTEXT> {
         match &self.0 {
-            EventRecordInner::Owned(evt) => Cow::Borrowed(&evt.buffer_context),
+            EventRecordInner::Owned(evt) => Cow::Borrowed(evt.buffer_context()),
             EventRecordInner::Raw(evt) => Cow::Borrowed(&evt.BufferContext),
             EventRecordInner::Serialized(evt) => Cow::Owned(evt.buffer_context()),
         }
@@ -343,7 +436,7 @@ impl<'a> EventRecord<'a> {
         let Some((_, user_data)) = parse_serialized(&bytes) else {
             return Err(crate::Error::from_hresult(crate::error::E_INVALID_DATA));
         };
-        let user_data_offset = bytes.len() - user_data.len();
+        let user_data_offset = (bytes.len() - user_data.len()) as u32;
         Ok(EventRecord(EventRecordInner::Serialized(
             EventRecordSerialized {
                 bytes,
@@ -368,44 +461,21 @@ impl<'a> EventRecord<'a> {
     /// | User data | the remaining bytes (at most 65535) |
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EventRecord"))]
     pub fn serialize(&self) -> Vec<u8> {
-        if let EventRecordInner::Serialized(evt) = &self.0 {
-            return evt.bytes.clone();
+        match &self.0 {
+            EventRecordInner::Serialized(evt) => evt.bytes.clone(),
+            EventRecordInner::Owned(evt) => evt.as_bytes().to_vec(),
+            EventRecordInner::Raw(evt) => {
+                // SAFETY: `EventRecordInner::Raw` can only be constructed through `unsafe`
+                // constructors guaranteeing buffer validity for `'a`.
+                let (total_len, _) = unsafe { serialized_raw_sizes(evt) };
+                let mut bytes = Vec::with_capacity(total_len);
+                unsafe {
+                    write_serialized_raw(bytes.as_mut_ptr(), evt, total_len);
+                    bytes.set_len(total_len);
+                }
+                bytes
+            }
         }
-
-        let mut items_iter = self.extended_data_item_iter();
-        let items: Vec<(u16, ExtendedDataItem)> =
-            core::iter::from_fn(|| items_iter.next_with_reserved1()).collect();
-        let user_data = self.get_user_data();
-        let size = SERIALIZED_PREFIX_LEN
-            + items
-                .iter()
-                .map(|(_, item)| EXT_ITEM_HEADER_LEN + padded_ext_data_len(item.data.len()))
-                .sum::<usize>()
-            + user_data.len();
-
-        let mut header = self.get_event_header().into_owned();
-        if items.is_empty() {
-            header.Flags &= !(EVENT_HEADER_FLAG_EXTENDED_INFO as u16);
-        } else {
-            header.Flags |= EVENT_HEADER_FLAG_EXTENDED_INFO as u16;
-        }
-
-        let mut bytes = Vec::with_capacity(size);
-        bytes.extend_from_slice(&u32::try_from(size).expect("event too large").to_le_bytes());
-        bytes.extend_from_slice(struct_bytes(&*self.get_buffer_context()));
-        bytes.extend_from_slice(struct_bytes(&header));
-        for (i, (reserved1, item)) in items.iter().enumerate() {
-            let flags = if i + 1 < items.len() {
-                item.flags | EXT_ITEM_LINKAGE
-            } else {
-                item.flags & !EXT_ITEM_LINKAGE
-            };
-            push_ext_item(&mut bytes, *reserved1, item.ext_type, flags, item.data);
-        }
-        bytes.extend_from_slice(user_data);
-        debug_assert_eq!(bytes.len(), size);
-
-        bytes
     }
 }
 
@@ -420,63 +490,59 @@ impl<'a> ToOwned for EventRecord<'a> {
 impl EventRecordOwned {
     // SAFETY: same buffer-validity contract as `EventRecord::from_ref`.
     pub(crate) unsafe fn from_raw(evt: &EVENT_RECORD) -> Self {
-        let raw_exdi = unsafe {
-            raw_slice(
-                evt.ExtendedData as *const EVENT_HEADER_EXTENDED_DATA_ITEM,
-                evt.ExtendedDataCount as usize,
-            )
-        };
-        let user_data =
-            unsafe { raw_slice(evt.UserData as *const u8, evt.UserDataLength as usize) };
-
-        // Size the buffer exactly, so it is allocated once and `into_boxed_slice` doesn't reallocate.
-        let ext_len: usize = raw_exdi
-            .iter()
-            .map(|exdi| {
-                let data_len = if exdi.DataPtr == 0 {
-                    0
-                } else {
-                    exdi.DataSize as usize
-                };
-                EXT_ITEM_HEADER_LEN + padded_ext_data_len(data_len)
-            })
-            .sum();
-        let mut data = Vec::with_capacity(ext_len + user_data.len());
-        for exdi in raw_exdi {
-            let item_data = unsafe { raw_slice(exdi.DataPtr as *const u8, exdi.DataSize as usize) };
-            push_ext_item(
-                &mut data,
-                exdi.Reserved1,
-                exdi.ExtType,
-                exdi.Anonymous._bitfield,
-                item_data,
-            );
+        let (total_len, user_data_offset) = unsafe { serialized_raw_sizes(evt) };
+        let len = u32::try_from(total_len).expect("event too large");
+        let user_data_offset = u32::try_from(user_data_offset).expect("event too large");
+        let word_count = total_len.div_ceil(size_of::<u64>());
+        let mut words = Box::<[u64]>::new_uninit_slice(word_count);
+        let dst = words.as_mut_ptr().cast::<u8>();
+        unsafe {
+            write_serialized_raw(dst, evt, total_len);
+            let tail_pad = word_count * size_of::<u64>() - total_len;
+            if tail_pad != 0 {
+                core::ptr::write_bytes(dst.add(total_len), 0, tail_pad);
+            }
+            EventRecordOwned {
+                words: words.assume_init(),
+                len,
+                user_data_offset,
+            }
         }
-        let user_data_offset = data.len();
-        data.extend_from_slice(user_data);
-        debug_assert_eq!(data.len(), data.capacity());
+    }
 
-        let mut event_header = evt.EventHeader;
-        if raw_exdi.is_empty() {
-            event_header.Flags &= !(EVENT_HEADER_FLAG_EXTENDED_INFO as u16);
-        } else {
-            event_header.Flags |= EVENT_HEADER_FLAG_EXTENDED_INFO as u16;
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `len <= words.len() * size_of::<u64>()` and all bytes in `words` are initialized.
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len as usize) }
+    }
+
+    fn event_header(&self) -> &EVENT_HEADER {
+        // SAFETY: `words` is 8-byte aligned, `SERIALIZED_HEADER_OFFSET == 8`, and `len >= 88`.
+        unsafe {
+            &*(self
+                .words
+                .as_ptr()
+                .cast::<u8>()
+                .add(SERIALIZED_HEADER_OFFSET) as *const EVENT_HEADER)
         }
+    }
 
-        EventRecordOwned {
-            event_header,
-            buffer_context: evt.BufferContext,
-            data: data.into_boxed_slice(),
-            user_data_offset,
+    fn buffer_context(&self) -> &ETW_BUFFER_CONTEXT {
+        // SAFETY: `words` is 8-byte aligned, `SERIALIZED_BUFFER_CONTEXT_OFFSET == 4`, and `len >= 88`.
+        unsafe {
+            &*(self
+                .words
+                .as_ptr()
+                .cast::<u8>()
+                .add(SERIALIZED_BUFFER_CONTEXT_OFFSET) as *const ETW_BUFFER_CONTEXT)
         }
     }
 
     fn extended_data_items(&self) -> &[u8] {
-        &self.data[..self.user_data_offset]
+        &self.as_bytes()[SERIALIZED_PREFIX_LEN..self.user_data_offset as usize]
     }
 
     fn user_data(&self) -> &[u8] {
-        &self.data[self.user_data_offset..]
+        &self.as_bytes()[self.user_data_offset as usize..]
     }
 }
 

@@ -248,7 +248,7 @@ impl<C: IntoEventStream> IntoEventStream for EventTrace<C> {
     /// The stream owns the trace, and dropping it stops the trace.
     fn into_stream(self) -> impl futures_core::Stream<Item = C::Item> {
         TraceStream {
-            stream: alloc::boxed::Box::pin(self.consumer.into_stream()),
+            stream: self.consumer.into_stream(),
             _thread: self.thread,
         }
     }
@@ -257,7 +257,7 @@ impl<C: IntoEventStream> IntoEventStream for EventTrace<C> {
 #[cfg(feature = "futures")]
 struct TraceStream<S> {
     // Declared first, so it's dropped before the trace is stopped.
-    stream: core::pin::Pin<alloc::boxed::Box<S>>,
+    stream: S,
     _thread: ProcessTraceThread,
 }
 
@@ -269,7 +269,10 @@ impl<S: futures_core::Stream> futures_core::Stream for TraceStream<S> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<S::Item>> {
-        self.get_mut().stream.as_mut().poll_next(cx)
+        // SAFETY: structural pin projection to `stream`; `TraceStream` never moves `stream` after
+        // pinning and has no custom `Drop` that could move it.
+        let stream = unsafe { self.map_unchecked_mut(|s| &mut s.stream) };
+        stream.poll_next(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
