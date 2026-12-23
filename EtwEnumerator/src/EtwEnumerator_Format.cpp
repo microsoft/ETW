@@ -1039,6 +1039,8 @@ public:
             else if (szFormat[iFormat] == '*')
             {
                 iFormat += 1; // Ignore precision '*'
+                m_copied = m_copiedBeforePrecision; // Discard '.', since "%.s" means "%.0s".
+                m_copiedBeforePrecision = 0;
             }
         }
 
@@ -1281,6 +1283,12 @@ class EtwEnumerator::FormatContext
     static const UINT8 InitialRecursionLimit = 3;
     static const UINT8 MaxRecursionLimit = 255;
 
+    // Limits on recursively formatting the values in an event message. Without
+    // these, a small event could expand to gigabytes of output: "%2%2%2...",
+    // "%3%3%3...", "%4%4%4...", etc.
+    static const unsigned MaxExpansions = 10000; // Number of '%'s
+    static const unsigned MaxExpansionSize = 0x100000; // Characters of output
+
 public:
 
     explicit FormatContext(
@@ -1299,6 +1307,8 @@ public:
         , m_utime()
         , m_removeTrailingSpaceAfterRecursionLevel()
         , m_cpuIndex()
+        , m_cExpansions()
+        , m_expansionStart()
         , m_nameBuffer()
         , m_propInfo()
     {
@@ -1426,6 +1436,8 @@ public:
 
         m_removeTrailingSpaceAfterRecursionLevel =
             removeTrailingSpace ? InitialRecursionLimit : MaxRecursionLimit;
+        m_cExpansions = 0;
+        m_expansionStart = m_output.size();
 
         auto const cTopLevelProperties =
             m_enum.m_pTraceEventInfo->TopLevelPropertyCount;
@@ -1456,7 +1468,9 @@ public:
                     m_enum.m_cbCooked,
                     static_cast<_TDH_IN_TYPE>(m_enum.m_cookedInType),
                     static_cast<_TDH_OUT_TYPE>(epi.nonStructType.OutType),
-                    m_enum.TeiString(epi.nonStructType.MapNameOffset));
+                    0 != (epi.Flags & PropertyHasCustomSchema)
+                    ? nullptr // MapNameOffset is actually CustomSchemaOffset.
+                    : m_enum.TeiString(epi.nonStructType.MapNameOffset));
 
                 m_enum.MoveNext();
                 if (m_enum.m_lastError != ERROR_SUCCESS)
@@ -1494,9 +1508,25 @@ public:
 
 private:
 
+    // Returns true if there is room to replace another '%' in a value.
+    bool CanExpand() noexcept
+    {
+        if (m_cExpansions >= MaxExpansions ||
+            m_output.size() - m_expansionStart >= MaxExpansionSize)
+        {
+            return false;
+        }
+
+        m_cExpansions += 1;
+        return true;
+    }
+
+    // isExpansion is false for a prefix or event message, or true for the
+    // values and parameter messages in them, which are limited by CanExpand.
     bool AddFormatImpl(
         _In_z_ LPCWSTR szFormatString,
-        UINT8 const recursionLimit) noexcept
+        UINT8 const recursionLimit,
+        bool const isExpansion = false) noexcept
     {
         LPCWSTR p;
         unsigned i;
@@ -1551,6 +1581,13 @@ private:
                     m_output.resize_unchecked(m_output.size() - 1);
                 }
 
+                break;
+            }
+
+            if (isExpansion && !CanExpand())
+            {
+                // Too much output. Leave the rest of this string unreplaced.
+                CheckWin32(m_enum.m_lastError, AppendWide(m_output, p + i));
                 break;
             }
 
@@ -1636,10 +1673,25 @@ private:
                     EtwStringBuilder scratchBuilder(m_scratchBuffer);
                     m_enum.m_lastError = m_enum.m_enumeratorCallbacks.GetParameterMessage(
                         m_enum.m_pEventRecord, index, scratchBuilder);
-                    if (m_enum.m_lastError != ERROR_SUCCESS)
+                    if (m_enum.m_lastError != ERROR_SUCCESS &&
+                        m_enum.m_lastError != ERROR_NOT_FOUND)
                     {
                         goto Done;
                     }
+                }
+
+                if (m_enum.m_lastError == ERROR_NOT_FOUND)
+                {
+                    // Leave the "%%n" unreplaced.
+                    m_enum.m_lastError = ERROR_SUCCESS;
+                    m_scratchBuffer.resize_unchecked(scratchOldSize);
+                    if (formatFromScratch)
+                    {
+                        p = m_scratchBuffer.data(); // We may have reallocated scratchBuffer.
+                    }
+
+                    CheckWin32(m_enum.m_lastError, AppendWide(m_output, p + iPercent, i - iPercent));
+                    continue;
                 }
 
                 // Trim trailing CR/LF.
@@ -1659,7 +1711,7 @@ private:
                     m_scratchBuffer.resize_unchecked(cch + scratchOldSize);
                     CheckOutOfMem(m_enum.m_lastError, m_scratchBuffer.push_back(L'\0')); // Ensure nul-termination.
                     pch = m_scratchBuffer.data() + scratchOldSize; // push_back may have reallocated.
-                    CheckAdd(AddFormatImpl(pch, effectiveRecursionLimit - 1));
+                    CheckAdd(AddFormatImpl(pch, effectiveRecursionLimit - 1, true));
                 }
 
                 // Clean up our use of scratch buffer.
@@ -2050,7 +2102,8 @@ private:
                         // Treat the value as a format string.
                         CheckAdd(AddFormatImpl(
                             m_scratchBuffer.data() + scratchOldSize,
-                            recursionLimit - 1));
+                            recursionLimit - 1,
+                            true));
                         break;
 
                     case ValueType_JsonCleanString:
@@ -2452,6 +2505,8 @@ private:
     _Field_size_(m_cParameterModules) HMODULE const* m_pParameterModules;
     unsigned m_cParameterModules;
     unsigned m_cpuIndex;
+    unsigned m_cExpansions; // Number of '%'s that have been recursively formatted.
+    unsigned m_expansionStart; // Size of m_output before the event message.
     EtwInternal::Buffer<wchar_t, 64> m_nameBuffer; // Storage for fallback %1 and %2 prefix variables.
     EtwInternal::Buffer<PropInfo, 16> m_propInfo; // 16 top-level properties without heap allocation
 };
@@ -2529,6 +2584,7 @@ EtwEnumerator::AppendCurrentEventNameFallback(
     EtwInternal::Buffer<wchar_t>& output) const noexcept
 {
     LSTATUS status;
+    auto const oldSize = output.size();
 
     // No EventName set. Try FILE+LINE.
     LPCWSTR const szEventAttributes = EventAttributes();
@@ -2553,6 +2609,7 @@ EtwEnumerator::AppendCurrentEventNameFallback(
     }
 
     // FILE+LINE not available. Fall back to IDvVERSION.
+    output.resize_unchecked(oldSize); // Remove FILE if there was no LINE.
     status = AppendPrintf(output, L"%uv%u",
         m_pEventRecord->EventHeader.EventDescriptor.Id,
         m_pEventRecord->EventHeader.EventDescriptor.Version);
@@ -2572,13 +2629,25 @@ EtwEnumerator::AppendCurrentKeywordsName(
 
     if (m_pTraceEventInfo->KeywordsNameOffset)
     {
-        auto pch = TeiStringNoCheck(m_pTraceEventInfo->KeywordsNameOffset);
-        auto cch = static_cast<unsigned>(wcslen(pch));
-        while (cch != 0 && pch[cch - 1] == L' ')
+        // List of nul-terminated strings, ending with an empty string.
+        auto const pchBegin = TeiStringNoCheck(m_pTraceEventInfo->KeywordsNameOffset);
+        for (auto pch = pchBegin; *pch != L'\0';)
         {
-            cch -= 1;
+            auto const cchName = static_cast<unsigned>(wcslen(pch));
+            auto cch = cchName;
+            while (cch != 0 && pch[cch - 1] == L' ')
+            {
+                cch -= 1;
+            }
+
+            if (pch != pchBegin)
+            {
+                CheckWin32(status, AppendLiteral(output, L", "));
+            }
+
+            CheckWin32(status, AppendWide(output, pch, cch));
+            pch += cchName + 1;
         }
-        CheckWin32(status, AppendWide(output, pch, cch));
     }
     else
     {
@@ -2892,8 +2961,12 @@ EtwEnumerator::AddCurrentEventAsJson(
             CheckWin32(m_lastError, AppendLiteral(output, LR"("keywords":)"));
             if (m_pTraceEventInfo->KeywordsNameOffset != 0)
             {
+                unsigned const oldSize = scratchBuffer.size();
+                CheckWin32(m_lastError, AppendCurrentKeywordsName(scratchBuffer));
                 CheckWin32(m_lastError, AppendStringAsJson(output,
-                    TeiStringNoCheck(m_pTraceEventInfo->KeywordsNameOffset)));
+                    scratchBuffer.data() + oldSize,
+                    scratchBuffer.size() - oldSize));
+                scratchBuffer.resize_unchecked(oldSize);
             }
             else
             {
@@ -3579,7 +3652,6 @@ EtwEnumerator::AddValue(
         break;
 
     case TDH_INTYPE_HEXINT32:
-    DefaultHEXINT32:
         if (cbData != 4)
         {
             m_lastError = ERROR_INVALID_PARAMETER;
@@ -3588,6 +3660,7 @@ EtwEnumerator::AddValue(
         else switch (outType)
         {
         default:
+        DefaultHEXINT32:
             m_lastError = AppendPrintf(output, L"0x%X", *static_cast<UINT32 const UNALIGNED*>(pData));
             type = ValueType_JsonCleanString;
             break;

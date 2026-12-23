@@ -136,8 +136,8 @@ EtwEnumerator::EtwEnumerator(
     , m_pbDataEnd()
     , m_pbDataNext()
     , m_pbCooked()
-    , m_cbCooked()
     , m_cbRaw()
+    , m_cbCooked()
     , m_cookedInType()
     , m_cbElement()
     , m_stackTop()
@@ -311,11 +311,6 @@ EtwEnumerator::StartEventWithTraceEventInfo(
         m_pEventRecord = pEventRecord;
         m_pbDataEnd = static_cast<BYTE const*>(m_pEventRecord->UserData) + m_pEventRecord->UserDataLength;
 
-        // Initialize "last seen value" for each property to 0xffff.
-        // This generally ensures we get a bounds error if we try to use
-        // an invalid property as an array length or field size.
-        memset(m_integerValues.data(), 0xff, m_integerValues.byte_size());
-
         ResetImpl();
         succeeded = true;
     }
@@ -338,6 +333,11 @@ EtwEnumerator::ResetImpl() noexcept
 
     m_pbDataNext = static_cast<BYTE const*>(m_pEventRecord->UserData);
     ASSERT(m_pbDataEnd == m_pbDataNext + m_pEventRecord->UserDataLength);
+
+    // Initialize "last seen value" for each property to MAXUINT32.
+    // This ensures we get an error if we try to use an invalid property as an
+    // array length or field size.
+    memset(m_integerValues.data(), 0xff, m_integerValues.byte_size());
 
     m_stack.clear();
     m_stackTop.PropertyIndex = 0;
@@ -1018,9 +1018,17 @@ EtwEnumerator::NextProperty() noexcept
             if (epi.Flags & PropertyParamCount)
             {
                 // Count comes from the value of a previous property.
-                m_stackTop.ArrayCount = m_integerValues[epi.countPropertyIndex];
-                m_stackTop.IsArray = true;
-                movedToItem = StartArray();
+                UINT32 const arrayCount = IntegerValue(epi.countPropertyIndex);
+                if (arrayCount > 0xffffu)
+                {
+                    movedToItem = SetErrorState(ERROR_INVALID_DATA);
+                }
+                else
+                {
+                    m_stackTop.ArrayCount = static_cast<USHORT>(arrayCount);
+                    m_stackTop.IsArray = true;
+                    movedToItem = StartArray();
+                }
             }
             else
             {
@@ -1220,7 +1228,7 @@ EtwEnumerator::StartValue() noexcept
     bool movedToItem;
     auto& epi = m_pTraceEventInfo->EventPropertyInfoArray[m_stackTop.PropertyIndex];
     USHORT const cbRemaining = static_cast<USHORT>(m_pbDataEnd - m_pbDataNext);
-    USHORT propertyLength;
+    UINT32 propertyLength;
 
     m_pbCooked = m_pbDataNext;
     m_cookedInType = epi.nonStructType.InType;
@@ -1270,7 +1278,7 @@ EtwEnumerator::StartValue() noexcept
         if (m_cbRaw <= cbRemaining)
         {
             UINT32 const val = *reinterpret_cast<UINT32 const UNALIGNED*>(m_pbDataNext);
-            m_integerValues[m_stackTop.PropertyIndex] = static_cast<USHORT>(val > 0xffffu ? 0xffffu : val);
+            m_integerValues[m_stackTop.PropertyIndex] = val > 0xffffu ? MAXUINT32 : val; // Always out of bounds.
             m_lastError = ERROR_SUCCESS;
             movedToItem = true;
             goto Done;
@@ -1315,7 +1323,10 @@ EtwEnumerator::StartValue() noexcept
 
         if (CurrentPropertyLength(&propertyLength))
         {
-            m_cbRaw = m_cbCooked = 2u * propertyLength;
+            // If m_cbCooked is truncated, m_cbRaw is out of bounds. (If
+            // propertyLength is MAXUINT32, doubling it is still out of bounds.)
+            m_cbRaw = 2u * propertyLength;
+            m_cbCooked = static_cast<USHORT>(m_cbRaw);
         }
         else
         {
@@ -1324,7 +1335,7 @@ EtwEnumerator::StartValue() noexcept
             propertyLength = static_cast<USHORT>(unaligned_wcsnlen(
                 reinterpret_cast<wchar_t const UNALIGNED*>(m_pbDataNext),
                 cbRemaining / 2u));
-            m_cbCooked = propertyLength * 2u;
+            m_cbCooked = static_cast<USHORT>(propertyLength * 2u);
             m_cbRaw =
                 cbRemaining / 2u == propertyLength
                 ? cbRemaining
@@ -1340,7 +1351,8 @@ EtwEnumerator::StartValue() noexcept
     case TDH_INTYPE_ANSISTRING:
         if (CurrentPropertyLength(&propertyLength))
         {
-            m_cbRaw = m_cbCooked = propertyLength;
+            m_cbRaw = propertyLength;
+            m_cbCooked = static_cast<USHORT>(m_cbRaw);
         }
         else
         {
@@ -1349,7 +1361,7 @@ EtwEnumerator::StartValue() noexcept
             propertyLength = static_cast<USHORT>(strnlen(
                 reinterpret_cast<char const*>(m_pbDataNext),
                 cbRemaining));
-            m_cbCooked = propertyLength;
+            m_cbCooked = static_cast<USHORT>(propertyLength);
             m_cbRaw =
                 cbRemaining == propertyLength
                 ? cbRemaining
@@ -1363,14 +1375,16 @@ EtwEnumerator::StartValue() noexcept
         break;
 
     case TDH_INTYPE_BINARY:
-        if (!CurrentPropertyLength(&propertyLength) &&
-            TDH_OUTTYPE_IPV6 == epi.nonStructType.OutType &&
-            TDH_INTYPE_BINARY == epi.nonStructType.InType)
+        if (!CurrentPropertyLength(&propertyLength))
         {
-            // Special case for incorrectly-defined IPV6 addresses.
-            propertyLength = 16;
+            // Special case for incorrectly-defined IPV6 addresses. Otherwise,
+            // there is no way to tell where the next field starts.
+            propertyLength = TDH_OUTTYPE_IPV6 == epi.nonStructType.OutType
+                ? 16u
+                : MAXUINT32; // Out of bounds.
         }
-        m_cbRaw = m_cbCooked = propertyLength;
+        m_cbRaw = propertyLength;
+        m_cbCooked = static_cast<USHORT>(m_cbRaw);
         break;
 
     case TDH_InTypeManifestCountedString:
@@ -1410,9 +1424,17 @@ EtwEnumerator::StartValue() noexcept
         }
         else
         {
-            m_pbCooked = m_pbDataNext + 4;
-            m_cbCooked = *reinterpret_cast<UINT16 const UNALIGNED*>(m_pbDataNext);
-            m_cbRaw = static_cast<USHORT>(m_cbCooked + 4);
+            UINT32 const cbData = *reinterpret_cast<UINT32 const UNALIGNED*>(m_pbDataNext);
+            if (cbRemaining - 4u < cbData)
+            {
+                m_cbRaw = MAXUINT32; // Out of bounds. Avoid overflow in cbData + 4.
+            }
+            else
+            {
+                m_pbCooked = m_pbDataNext + 4;
+                m_cbCooked = static_cast<USHORT>(cbData);
+                m_cbRaw = cbData + 4u;
+            }
         }
         break;
 
@@ -1458,7 +1480,7 @@ EtwEnumerator::StartValue() noexcept
         {
             m_pbCooked += propertyLength;
             m_cbCooked = 8u + (m_pbDataNext[propertyLength + 1u] * 4u);
-            m_cbRaw = static_cast<USHORT>(propertyLength + m_cbCooked);
+            m_cbRaw = propertyLength + m_cbCooked;
         }
         break;
 
@@ -1510,7 +1532,7 @@ EtwEnumerator::StartValueCounted() noexcept
     {
         m_pbCooked = m_pbDataNext + 2;
         m_cbCooked = m_pbDataNext[0] | (static_cast<unsigned>(m_pbDataNext[1]) << 8);
-        m_cbRaw = static_cast<USHORT>(m_cbCooked + 2);
+        m_cbRaw = m_cbCooked + 2u;
     }
 }
 
@@ -1526,7 +1548,7 @@ EtwEnumerator::StartValueReversedCounted() noexcept
     {
         m_pbCooked = m_pbDataNext + 2;
         m_cbCooked = (static_cast<unsigned>(m_pbDataNext[0]) << 8) | m_pbDataNext[1];
-        m_cbRaw = static_cast<USHORT>(m_cbCooked + 2);
+        m_cbRaw = m_cbCooked + 2u;
     }
 }
 
@@ -1641,9 +1663,23 @@ EtwEnumerator::StringViewResult(
     return ok;
 }
 
+/*
+Returns the last seen value of an integer property that is used as another
+property's array length or field size. Returns MAXUINT32 if the property does
+not have a value or if its value is larger than 0xffff.
+*/
+UINT32
+EtwEnumerator::IntegerValue(
+    USHORT propertyIndex) const noexcept
+{
+    return propertyIndex < m_integerValues.size()
+        ? m_integerValues[propertyIndex]
+        : MAXUINT32;
+}
+
 bool
 EtwEnumerator::CurrentPropertyLength(
-    _Out_ USHORT* pLength) const noexcept
+    _Out_ UINT32* pLength) const noexcept
 {
     bool hasLength;
     auto& epi = m_pTraceEventInfo->EventPropertyInfoArray[m_stackTop.PropertyIndex];
@@ -1651,7 +1687,7 @@ EtwEnumerator::CurrentPropertyLength(
     if (0 != (epi.Flags & PropertyParamLength))
     {
         // Length comes from the value of a previous property.
-        *pLength = m_integerValues[epi.lengthPropertyIndex];
+        *pLength = IntegerValue(epi.lengthPropertyIndex);
         hasLength = true;
     }
     else if (
