@@ -154,7 +154,7 @@ private:
         // Print out the WPP event in a traditional format:
         // [CPU]PID.TID::TIME [Provider]Message
         wprintf(L"[%u]%04X.%04X::%04u-%02u-%02uT%02u:%02u:%02u.%03u [",
-            pEventRecord->BufferContext.ProcessorNumber,
+            GetEventProcessorIndex(pEventRecord),
             pEventRecord->EventHeader.ProcessId,
             pEventRecord->EventHeader.ThreadId,
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);

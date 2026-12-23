@@ -744,7 +744,8 @@ public:
         _Out_ EtwStringViewZ* pString) noexcept;
 
     /*
-    Formats the current event's keywords as if by %!KEYWORDS!.
+    Formats the current event's keywords as if by %!KEYWORDS!. If there is more
+    than one keyword name, they are separated by ", ".
 
     PRECONDITION: State != None, i.e. this can be called after a successful
     call to StartEvent or StartEventWithTraceEventInfo, until a call to Clear.
@@ -882,8 +883,8 @@ public:
       unwanted recursion, potentially improving rendering performance.)
     - Otherwise, the property will be replaced using default formatting, then
       any nul characters will be replaced with spaces, and then the replaced
-      string will be recursively formatted (up to an implementation-defined
-      recursion depth limit).
+      string will be recursively formatted (up to implementation-defined limits
+      on the recursion depth and the size of the result).
 
     This method formats %%n parameters by calling
     enumeratorCallbacks.GetParameterMessage(). If GetParameterMessage
@@ -1406,8 +1407,11 @@ private:
         EtwInternal::Buffer<EtwWCHAR>& output,
         _Out_ EtwStringViewZ* pString) noexcept;
 
+    UINT32 IntegerValue(
+        USHORT propertyIndex) const noexcept;
+
     bool CurrentPropertyLength(
-        _Out_ USHORT* pLength) const noexcept;
+        _Out_ UINT32* pLength) const noexcept;
 
     _Ret_opt_z_ EtwPCWSTR EventName() const noexcept;
 
@@ -1527,7 +1531,7 @@ private:
     EtwEnumeratorCallbacks& m_enumeratorCallbacks;
 
     // Assume most events have fewer than 32 properties.
-    EtwInternal::Buffer<USHORT, 32> m_integerValues;
+    EtwInternal::Buffer<UINT32, 32> m_integerValues;
 
     // Assume most events have fewer than 4 levels of nested structures.
     EtwInternal::Buffer<StackEntry, 4> m_stack;
@@ -1752,7 +1756,13 @@ struct EtwEventInfo
     EtwPCWSTR ProviderName;
     EtwPCWSTR LevelName;
     EtwPCWSTR ChannelName;
+
+    /*
+    The names of the event's keywords. If this is not null, it is a list of
+    nul-terminated strings, followed by an additional nul.
+    */
     EtwPCWSTR KeywordsName;
+
     EtwPCWSTR TaskName;
     EtwPCWSTR OpcodeName;
     EtwPCWSTR EventMessage;
@@ -2155,8 +2165,11 @@ public:
     and causing FormatCurrentEvent() to fall back to formatting without the
     EventMessage).
 
-    If this method returns an error, it will cause event message formatting to
-    fail. Note that if event message formatting fails with error
+    If this method returns ERROR_NOT_FOUND then the "%%n" parameter string will
+    be left unreplaced.
+
+    If this method returns any other error, it will cause event message
+    formatting to fail. Note that if event message formatting fails with error
     ERROR_MR_MID_NOT_FOUND, FormatCurrentMessage() will retry formatting as if
     the event did not have an EventMessage instead of returning the
     ERROR_MR_MID_NOT_FOUND error to the caller.

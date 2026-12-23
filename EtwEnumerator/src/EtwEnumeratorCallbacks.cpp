@@ -226,13 +226,22 @@ EtwEnumeratorCallbacks::FormatMapValue(
     ULONG matchedBits;
     PCWSTR szMap;
 
+    // If the MOF class has no ValueMap or BitMap qualifier, each entry's index
+    // is its value or bit position.
+    bool const isIndexed = 0 != (pMapInfo->Flag & EVENTMAP_INFO_FLAG_WBEM_NO_MAP);
+    if (!isIndexed && pMapInfo->MapEntryValueType != EVENTMAP_ENTRY_VALUETYPE_ULONG)
+    {
+        // The entries' values are strings, not integers.
+        goto Done;
+    }
+
     switch (pMapInfo->Flag & ~EVENTMAP_INFO_FLAG_WBEM_NO_MAP)
     {
     case EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP:
     case EVENTMAP_INFO_FLAG_WBEM_VALUEMAP:
 
         // Valuemap:
-        if (pMapInfo->Flag & EVENTMAP_INFO_FLAG_WBEM_NO_MAP)
+        if (isIndexed)
         {
             // Indexed value map:
             if (value < pMapInfo->EntryCount)
@@ -281,7 +290,12 @@ EtwEnumeratorCallbacks::FormatMapValue(
 
         for (ULONG i = 0; i != pMapInfo->EntryCount; i += 1)
         {
-            ULONG const mask = pMapInfo->MapEntryArray[i].Value;
+            if (isIndexed && i >= 32)
+            {
+                break;
+            }
+
+            ULONG const mask = isIndexed ? 1u << i : pMapInfo->MapEntryArray[i].Value;
             if ((value & mask) == mask)
             {
                 if (mask != 0 || value == 0)
