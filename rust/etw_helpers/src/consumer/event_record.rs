@@ -330,16 +330,27 @@ impl<'a> EventRecord<'a> {
         self.event_header().ActivityId
     }
 
-    /// When the event was written.
+    /// When the event was written, as a `FILETIME` value: the number of 100-nanosecond intervals since
+    /// January 1, 1601 (UTC). See also [`system_time`](Self::system_time).
     ///
-    /// Not meaningful for an event from a trace you opened yourself with
-    /// `PROCESS_TRACE_MODE_RAW_TIMESTAMP`; use `event_header().TimeStamp` instead.
-    pub fn timestamp(&self) -> SystemTime {
-        // `TimeStamp` is a FILETIME: 100 ns intervals since 1601.
+    /// For an event from a trace you opened yourself with `PROCESS_TRACE_MODE_RAW_TIMESTAMP`, this is
+    /// in the units of the session's clock instead.
+    pub fn timestamp(&self) -> i64 {
+        self.event_header().TimeStamp
+    }
+
+    /// When the event was written, as a [`SystemTime`].
+    ///
+    /// Not meaningful if [`timestamp`](Self::timestamp) isn't a `FILETIME`.
+    ///
+    /// `SystemTime` needs the standard library. This crate always uses it for now, but once it supports
+    /// `no_std`, this will only be available with a `std` feature. [`timestamp`](Self::timestamp) will
+    /// always be available.
+    pub fn system_time(&self) -> SystemTime {
         const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
         let duration =
             |ticks: u64| Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
-        let filetime = self.event_header().TimeStamp.max(0) as u64;
+        let filetime = self.timestamp().max(0) as u64;
         match filetime.checked_sub(UNIX_EPOCH_FILETIME) {
             Some(since_epoch) => UNIX_EPOCH + duration(since_epoch),
             None => UNIX_EPOCH - duration(UNIX_EPOCH_FILETIME - filetime),
@@ -459,7 +470,7 @@ impl fmt::Debug for EventRecord<'_> {
             .field("keyword", &format_args!("{:#x}", self.keyword()))
             .field("process_id", &self.process_id())
             .field("thread_id", &self.thread_id())
-            .field("timestamp", &self.event_header().TimeStamp)
+            .field("timestamp", &self.timestamp())
             .field("user_data_len", &self.user_data().len())
             .finish_non_exhaustive()
     }
@@ -738,22 +749,24 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_converts_any_filetime() {
-        let timestamp = |filetime| {
+    fn system_time_converts_any_filetime() {
+        let system_time = |filetime| {
             let mut record = raw_record(&mut [], &mut []);
             record.EventHeader.TimeStamp = filetime;
-            unsafe { EventRecord::from_ref(&record) }.timestamp()
+            let evt = unsafe { EventRecord::from_ref(&record) };
+            assert_eq!(evt.timestamp(), filetime);
+            evt.system_time()
         };
         // 2009-07-25 23:00:00.1234567 UTC
         assert_eq!(
-            timestamp(128_930_364_001_234_567),
+            system_time(128_930_364_001_234_567),
             UNIX_EPOCH + Duration::new(1_248_562_800, 123_456_700)
         );
         let start_of_1601 = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
-        assert_eq!(timestamp(0), start_of_1601);
+        assert_eq!(system_time(0), start_of_1601);
         // Deserialized events can contain anything, which mustn't panic.
-        assert_eq!(timestamp(i64::MIN), start_of_1601);
-        assert!(timestamp(i64::MAX) > UNIX_EPOCH);
+        assert_eq!(system_time(i64::MIN), start_of_1601);
+        assert!(system_time(i64::MAX) > UNIX_EPOCH);
     }
 
     #[test]

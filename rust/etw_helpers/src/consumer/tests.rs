@@ -366,7 +366,7 @@ fn borrowed_event_stays_valid() -> TestResult {
     std::thread::sleep(Duration::from_millis(200));
     assert!(session.is_ours(&evt));
     assert_eq!(evt.keyword(), 1);
-    assert!(evt.timestamp().elapsed().unwrap() < WAIT * 6);
+    assert!(evt.system_time().elapsed().unwrap() < WAIT * 6);
 
     let evt = trace.next()?.expect("the trace is still running");
     assert_eq!(evt.keyword(), 2);
