@@ -16,7 +16,7 @@ you can opt in to borrowing events straight from ETW's buffers instead, and the 
 use etw_helpers::consumer::Trace;
 
 fn main() -> Result<(), etw_helpers::Error> {
-    for evt in Trace::open_file("trace.etl").start()? {
+    for evt in Trace::from_file("trace.etl").begin_processing()? {
         let evt = evt?;
         println!("event {} with {} bytes of payload", evt.id(), evt.user_data().len());
     }
@@ -24,18 +24,31 @@ fn main() -> Result<(), etw_helpers::Error> {
 }
 ```
 
+## Sessions and traces
+
+ETW has two sides, which this crate keeps apart:
+
+- A **session** collects events from the providers that are enabled in it. It can write them to a log file, deliver them
+  in real time, or just keep them in memory. Sessions belong to the system, and can outlive the program that started
+  them. See `etw_helpers::controller`.
+- A **trace** reads events, from a log file or from a real-time session. See `etw_helpers::consumer`.
+
+You only need a session of your own to collect events. To read a log file, or events from a session that something else
+started, a trace is enough.
+
 ## Features
 
-- **Reading events** (`etw_helpers::consumer`): `Trace::open_file` / `Trace::open_session` read a `.etl` file or a
+- **Reading events** (`etw_helpers::consumer`): `Trace::from_file` / `Trace::from_session` read a `.etl` file or a
   real-time session on a background thread, with blocking and async methods to get its events.
 - **Event records**: `EventRecord` has accessors for the event's provider, ID, timestamp and so on, its payload and its
   extended data items. `as_raw()` returns it as an `EVENT_RECORD`, for APIs such as `TdhGetEventInformation`.
   `to_serialized()` / `EventRecord::from_serialized()` convert it to and from bytes in the
   `TDH_SERIALIZED_EVENT_RECORD` format used by `TdhEx1SerializeEventRecord`.
 - **Session control** (`etw_helpers::controller`): start sessions with `SessionBuilder` (real-time, log file or in-memory
-  buffering), attach to running ones with `get_existing_session`, enable and disable providers, and get statistics such
+  buffering), attach to running ones with `Session::attach`, enable and disable providers, and get statistics such
   as how many events were lost.
-- **Event processing**: `start_with()` calls your own `EventProcessor` for each event, directly on the background thread.
+- **Event processing**: `begin_processing_with()` calls your own `EventProcessor` for each event, directly on the
+  background thread.
 
 No Cargo features are enabled by default:
 
@@ -68,7 +81,7 @@ cargo run --example basic_realtime
 Loop over a trace as above, or call `next()`, which returns `None` once the trace has ended:
 
 ```rust
-let mut trace = Trace::open_file("trace.etl").buffer_count(4096).start()?;
+let mut trace = Trace::from_file("trace.etl").buffer_count(4096).begin_processing()?;
 while let Some(evt) = trace.next()? {
     println!("event {} from process {}", evt.id(), evt.process_id());
 }
@@ -77,27 +90,26 @@ while let Some(evt) = trace.next()? {
 A background thread reads ahead while you handle each event, and waits once `buffer_count` events (1024 by default) are
 queued. The trace takes all the queued events at once, so up to twice that many can be in memory.
 
-### Reading a real-time session
+### Reading events from a real-time session
 
-A real-time session runs until it's stopped, so `next()` blocks until there's another event. To do something else while
-the session is quiet, use `next_timeout()`:
+Start a session, enable providers in it, and connect a trace to it. The session runs until it's stopped, so `next()`
+blocks until there's another event. To do something else while the session is quiet, use `next_timeout()`:
 
 ```rust
-use etw_helpers::consumer::{EventOrTimeout, Trace};
+use etw_helpers::consumer::EventOrTimeout;
 use etw_helpers::controller::SessionBuilder;
 use std::time::Duration;
 use windows_sys::core::GUID;
 
-const SESSION_NAME: &str = "MyTraceSession";
 let provider = GUID::from_u128(0x00000000_0000_0000_0000_000000000000); // Your provider's GUID
 
-// Dropping `session` stops it.
-let session = SessionBuilder::new_realtime_mode(SESSION_NAME)
+// Dropping `session` stops it, which also ends the trace.
+let session = SessionBuilder::new_realtime_mode("MySession")
     .replace_existing() // Stop any running session with the same name
     .start()?;
 session.enable_provider(&provider, 0xFF, 0)?; // All levels and keywords
 
-let mut trace = Trace::open_session(SESSION_NAME).start()?;
+let mut trace = session.connect_realtime().begin_processing()?;
 while let Some(evt) = trace.next_timeout(Duration::from_secs(5))? {
     if let EventOrTimeout::Event(evt) = evt {
         println!("event {}", evt.id());
@@ -108,6 +120,8 @@ while let Some(evt) = trace.next_timeout(Duration::from_secs(5))? {
 ```
 
 `SessionBuilder::new_file_mode` starts a session that writes a log file, which can deliver events in real time too.
+
+If something else started the session, all you need is its name: `Trace::from_session("TheirSession")`.
 
 ### Ending a trace
 
@@ -124,7 +138,7 @@ buffered, so keep getting events until there are no more. `stop_and_wait()` wait
 your executor's timeout:
 
 ```rust
-let mut trace = Trace::open_session("MyTraceSession").start()?;
+let mut trace = Trace::from_session("MySession").begin_processing()?;
 while let Ok(evt) = tokio::time::timeout(Duration::from_secs(5), trace.next_async()).await {
     let Some(evt) = evt? else { break };
     println!("event {}", evt.id());
@@ -136,12 +150,12 @@ of a `for` loop.
 
 ### Borrowing events
 
-`start_borrowed()` returns a `BorrowedTrace`, which reads each event straight from the ETW buffer instead of copying it. It
-has the same methods as `Trace`, but it isn't an iterator or a stream, because each event borrows the trace until you move
-on. The background thread waits while you handle each one. Use `into_owned()` to keep an event:
+`begin_processing_borrowed()` returns a `BorrowedTrace`, which reads each event straight from the ETW buffer instead of
+copying it. It has the same methods as `Trace`, but it isn't an iterator or a stream, because each event borrows the
+trace until you move on. The background thread waits while you handle each one. Use `into_owned()` to keep an event:
 
 ```rust
-let mut trace = Trace::open_file("trace.etl").start_borrowed()?;
+let mut trace = Trace::from_file("trace.etl").begin_processing_borrowed()?;
 let mut kept = Vec::new();
 while let Some(evt) = trace.next()? {
     println!("event {}", evt.id());
@@ -159,7 +173,8 @@ it. Use it if:
 
 ### Processing events on the background thread
 
-To handle events without passing them to another thread, implement `EventProcessor` and start the trace with it:
+To handle events without passing them to another thread, implement `EventProcessor` and pass it to
+`begin_processing_with()`:
 
 ```rust
 use etw_helpers::consumer::{EventProcessor, EventRecord, Trace};
@@ -173,12 +188,12 @@ impl EventProcessor for Print {
     }
 }
 
-let trace = Trace::open_file("trace.etl").start_with(Print)?;
+let trace = Trace::from_file("trace.etl").begin_processing_with(Print)?;
 trace.wait()?; // Until the whole file has been read
 ```
 
-`start_with()` returns a `ProcessorTrace`, which stops the trace when dropped. `wait_timeout()` and `stop_and_wait()` wait for
-it too.
+`begin_processing_with()` returns a `ProcessorTrace`, which stops the trace when dropped. `wait_timeout()` and
+`stop_and_wait()` wait for it too.
 
 ### Profiling
 

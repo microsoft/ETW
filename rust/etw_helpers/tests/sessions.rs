@@ -1,8 +1,8 @@
-use etw_helpers::controller::{SessionBuilder, get_existing_session};
+use etw_helpers::controller::{Session, SessionBuilder};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_WMI_INSTANCE_NOT_FOUND};
 
 fn is_running(session_name: &str) -> bool {
-    match get_existing_session(session_name) {
+    match Session::attach(session_name) {
         Ok(_) => true,
         Err(err) => {
             let not_found = etw_helpers::Error::from_win32(ERROR_WMI_INSTANCE_NOT_FOUND);
@@ -35,22 +35,21 @@ fn starting_replaces_an_existing_session_only_if_asked() -> Result<(), etw_helpe
     Ok(())
 }
 
-// Only a handle to a session you started stops it when dropped.
+// Only a session you started stops when dropped.
 #[test]
-fn dropping_an_attached_or_detached_handle_leaves_the_session_running()
--> Result<(), etw_helpers::Error> {
+fn dropping_an_attached_or_detached_session_leaves_it_running() -> Result<(), etw_helpers::Error> {
     const NAME: &str = "EtwSession-Rust-Tests-Detach";
 
     let session = SessionBuilder::new_realtime_mode(NAME)
         .replace_existing()
         .start()?;
-    drop(get_existing_session(NAME)?);
+    drop(Session::attach(NAME)?);
     assert!(is_running(NAME));
 
     drop(session.detach());
     assert!(is_running(NAME));
 
-    let stats = get_existing_session(NAME)?.stop()?;
+    let stats = Session::attach(NAME)?.stop()?;
     assert_eq!(stats.events_lost, 0);
     assert!(!is_running(NAME));
     Ok(())
@@ -75,12 +74,16 @@ fn stale_session_does_not_affect_other_sessions() -> Result<(), etw_helpers::Err
         session.statistics()?;
     }
 
-    get_existing_session(STALE)?.stop()?;
+    Session::attach(STALE)?.stop()?;
     let other = start(OTHER)?;
     let provider = windows_sys::core::GUID::from_u128(0x7e8f0fd3_9a0c_4a53_8a6f_6a7f5d0f3a11);
     assert_eq!(session.statistics().err(), not_found);
     assert_eq!(session.enable_provider(&provider, 0xFF, 0).err(), not_found);
     assert_eq!(session.disable_provider(&provider).err(), not_found);
+    assert_eq!(
+        session.connect_realtime().begin_processing().err(),
+        not_found
+    );
     drop(session);
     other.statistics()?;
     Ok(())

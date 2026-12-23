@@ -12,7 +12,8 @@
 //! with `ERROR_WMI_INSTANCE_NOT_FOUND`, and the example exits with it. Reading a real-time session
 //! requires administrator rights or membership in the "Performance Log Users" group.
 //!
-//! To start a session from Rust instead, see `etw_helpers::controller::SessionBuilder`.
+//! To start a session from Rust instead, use `etw_helpers::controller::SessionBuilder`, and read from
+//! it with `Session::connect_realtime()`.
 
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ const DURATION: Duration = Duration::from_secs(10);
 
 fn main() -> Result<(), etw_helpers::Error> {
     // Connect to the running session and start processing its events on a background thread, which
-    // queues copies of them. To borrow events from ETW instead, use `start_borrowed()`.
-    let mut trace = Trace::open_session(SESSION_NAME).start()?;
+    // queues copies of them. To borrow events from ETW instead, use `begin_processing_borrowed()`.
+    let mut trace = Trace::from_session(SESSION_NAME).begin_processing()?;
 
     let start = Instant::now();
     let mut count = 0;

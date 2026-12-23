@@ -410,7 +410,7 @@ fn unexpected() -> crate::Error {
 
 /// Handles the events that ProcessTrace delivers, on the ProcessTrace thread.
 ///
-/// Pass one to [`TraceBuilder::start_with`](crate::consumer::TraceBuilder::start_with) to handle
+/// Pass one to [`TraceBuilder::begin_processing_with`](crate::consumer::TraceBuilder::begin_processing_with) to handle
 /// events directly on the ProcessTrace thread. To read them from your own thread, use
 /// [`Trace`](crate::consumer::Trace) instead.
 pub trait EventProcessor: Send + Sync {

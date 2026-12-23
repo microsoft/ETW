@@ -18,20 +18,30 @@ pub enum EventOrTimeout<'a> {
     Timeout,
 }
 
-/// Opens a trace. Created by [`Trace::open_file`] and [`Trace::open_session`].
+/// Configures and opens a trace. Created by [`Trace::from_file`], [`Trace::from_session`] and
+/// [`Session::connect_realtime`](crate::controller::Session::connect_realtime).
 ///
-/// Nothing is opened until [`start`](Self::start), [`start_borrowed`](Self::start_borrowed) or
-/// [`start_with`](Self::start_with) is called.
+/// Nothing is opened until one of the `begin_processing` methods is called. They all process the trace
+/// on a background thread, and return without waiting for any events.
 #[derive(Clone, Debug)]
-#[must_use = "a trace isn't opened until it's started"]
+#[must_use = "a trace isn't opened until it begins processing"]
 pub struct TraceBuilder {
-    name: String,
+    // An error from finding the source is reported when the trace is opened.
+    name: Result<String, crate::Error>,
     is_file: bool,
     buffer_count: usize,
 }
 
 impl TraceBuilder {
-    /// Sets how many events [`start`](Self::start) queues. Defaults to 1024.
+    pub(crate) fn new(name: Result<String, crate::Error>, is_file: bool) -> Self {
+        TraceBuilder {
+            name,
+            is_file,
+            buffer_count: 1024,
+        }
+    }
+
+    /// Sets how many events [`begin_processing`](Self::begin_processing) queues. Defaults to 1024.
     ///
     /// The background thread waits while the queue is full. The trace takes all the queued events
     /// at once, so up to `event_count` more can be queued while it returns those. With 0, each
@@ -47,7 +57,7 @@ impl TraceBuilder {
     ///
     /// Fails if a log file can't be opened. A session that doesn't exist is only reported by the
     /// first call to get an event, because that's when ETW finds out.
-    pub fn start(self) -> Result<Trace, crate::Error> {
+    pub fn begin_processing(self) -> Result<Trace, crate::Error> {
         let (receiver, processor) = owned_channel(self.buffer_count);
         Ok(Trace {
             receiver,
@@ -55,11 +65,11 @@ impl TraceBuilder {
         })
     }
 
-    /// Like [`start`](Self::start), but lends each event straight from the ETW buffer instead of
+    /// Like [`begin_processing`](Self::begin_processing), but lends each event straight from the ETW buffer instead of
     /// copying it, which blocks the background thread until you move on to the next one. See
     /// [`BorrowedTrace`] for when that's worthwhile. No events are queued, so
     /// [`buffer_count`](Self::buffer_count) has no effect.
-    pub fn start_borrowed(self) -> Result<BorrowedTrace, crate::Error> {
+    pub fn begin_processing_borrowed(self) -> Result<BorrowedTrace, crate::Error> {
         let (receiver, processor) = lent_channel();
         Ok(BorrowedTrace {
             receiver,
@@ -68,12 +78,12 @@ impl TraceBuilder {
     }
 
     /// Opens the trace and starts processing it on a background thread, which calls `processor` for
-    /// each event. Use this to handle events directly on that thread; otherwise, [`start`](Self::start)
-    /// is simpler. No events are queued, so [`buffer_count`](Self::buffer_count) has no effect.
+    /// each event. Use this to handle events directly on that thread; otherwise,
+    /// [`begin_processing`](Self::begin_processing) is simpler. No events are queued, so [`buffer_count`](Self::buffer_count) has no effect.
     ///
     /// Fails if a log file can't be opened. A session that doesn't exist is only reported when the
     /// trace ends, straight away, because that's when ETW finds out.
-    pub fn start_with(
+    pub fn begin_processing_with(
         self,
         processor: impl EventProcessor + 'static,
     ) -> Result<ProcessorTrace, crate::Error> {
@@ -86,7 +96,12 @@ impl TraceBuilder {
         &self,
         processor: impl EventProcessor + 'static,
     ) -> Result<ProcessTraceThread, crate::Error> {
-        ProcessTraceHandle::open(&self.name, self.is_file, processor)?.process_trace()
+        ProcessTraceHandle::open(
+            self.name.as_ref().map_err(|err| *err)?,
+            self.is_file,
+            processor,
+        )?
+        .process_trace()
     }
 }
 
@@ -148,7 +163,7 @@ fn unexpected() -> crate::Error {
 /// ```no_run
 /// use etw_helpers::consumer::Trace;
 ///
-/// let mut trace = Trace::open_file("sample.etl").start()?;
+/// let mut trace = Trace::from_file("sample.etl").begin_processing()?;
 /// while let Some(evt) = trace.next()? {
 ///     println!("event {}", evt.id());
 /// }
@@ -166,28 +181,25 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Opens the `.etl` log file `file_name`.
+    /// Reads the `.etl` log file `file_name`.
     ///
-    /// Starting it fails with `ERROR_INVALID_PARAMETER` if `file_name` is empty, contains a nul
+    /// Opening it fails with `ERROR_INVALID_PARAMETER` if `file_name` is empty, contains a nul
     /// character, or is 1024 or more UTF-16 code units long.
-    pub fn open_file(file_name: &str) -> TraceBuilder {
-        TraceBuilder {
-            name: file_name.into(),
-            is_file: true,
-            buffer_count: 1024,
-        }
+    pub fn from_file(file_name: &str) -> TraceBuilder {
+        TraceBuilder::new(Ok(file_name.into()), true)
     }
 
-    /// Opens the running real-time session `session_name`.
+    /// Reads events from the running session `session_name` in real time. For a session you have a
+    /// [`Session`](crate::controller::Session) for, use
+    /// [`connect_realtime`](crate::controller::Session::connect_realtime) instead.
     ///
-    /// Starting it fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul
+    /// If the session doesn't exist, or doesn't deliver events in real time, getting the first event
+    /// fails with `ERROR_WMI_INSTANCE_NOT_FOUND`.
+    ///
+    /// Opening it fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul
     /// character, or is 1024 or more UTF-16 code units long.
-    pub fn open_session(session_name: &str) -> TraceBuilder {
-        TraceBuilder {
-            name: session_name.into(),
-            is_file: false,
-            buffer_count: 1024,
-        }
+    pub fn from_session(session_name: &str) -> TraceBuilder {
+        TraceBuilder::new(Ok(session_name.into()), false)
     }
 
     /// Blocks until the next event arrives, and returns it, or `None` once the trace has ended.
@@ -208,7 +220,7 @@ impl Trace {
     /// use std::time::Duration;
     /// use etw_helpers::consumer::{EventOrTimeout, Trace};
     ///
-    /// let mut trace = Trace::open_session("my-session").start()?;
+    /// let mut trace = Trace::from_session("my-session").begin_processing()?;
     /// while let Some(evt) = trace.next_timeout(Duration::from_secs(1))? {
     ///     let EventOrTimeout::Event(evt) = evt else {
     ///         println!("no events in the last second");
@@ -352,7 +364,7 @@ impl futures_core::Stream for TraceStream {
 
 /// Like [`Trace`], but lends each event straight from the ETW buffer instead of copying it. The
 /// background thread waits until you move on to the next event. Opt in to it with
-/// [`TraceBuilder::start_borrowed`].
+/// [`TraceBuilder::begin_processing_borrowed`].
 ///
 /// Prefer [`Trace`] unless you need one of these:
 ///
@@ -363,7 +375,7 @@ impl futures_core::Stream for TraceStream {
 /// ```no_run
 /// use etw_helpers::consumer::Trace;
 ///
-/// let mut trace = Trace::open_file("sample.etl").start_borrowed()?;
+/// let mut trace = Trace::from_file("sample.etl").begin_processing_borrowed()?;
 /// while let Some(evt) = trace.next()? {
 ///     println!("event {}", evt.id());
 /// }
@@ -461,7 +473,7 @@ impl BorrowedTrace {
 }
 
 /// A log file or real-time session being processed on a background thread, which calls an
-/// [`EventProcessor`] for each event. Started by [`TraceBuilder::start_with`].
+/// [`EventProcessor`] for each event. Started by [`TraceBuilder::begin_processing_with`].
 ///
 /// ```no_run
 /// use etw_helpers::consumer::{EventProcessor, EventRecord, Trace};
@@ -476,7 +488,7 @@ impl BorrowedTrace {
 /// }
 ///
 /// // Waits until the whole file has been read.
-/// Trace::open_file("sample.etl").start_with(Print)?.wait()?;
+/// Trace::from_file("sample.etl").begin_processing_with(Print)?.wait()?;
 /// # Ok::<(), etw_helpers::Error>(())
 /// ```
 ///

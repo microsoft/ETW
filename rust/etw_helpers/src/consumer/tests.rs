@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_WMI_INSTANCE_NOT_FOUND};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_WMI_INSTANCE_NOT_FOUND,
+};
 use windows_sys::Win32::System::Diagnostics::Etw::TdhGetEventInformation;
 use windows_sys::core::GUID;
 
 use crate::consumer::{
     BorrowedTrace, EventOrTimeout, EventProcessor, EventRecord, ProcessorTrace, Trace,
 };
-use crate::controller::{ControlTraceHandle, FileMode, SessionBuilder};
+use crate::controller::{FileMode, Session, SessionBuilder};
 use crate::error::{E_INVALID_DATA, E_UNEXPECTED, hresult_from_win32};
 use crate::test_util::{guid_eq, wait_until_enabled};
 
@@ -49,7 +51,7 @@ struct RealtimeSession {
     name: String,
     provider: Provider,
     provider_id: GUID,
-    _session: ControlTraceHandle,
+    session: Session,
 }
 
 impl RealtimeSession {
@@ -68,7 +70,7 @@ impl RealtimeSession {
             name,
             provider,
             provider_id,
-            _session: session,
+            session,
         })
     }
 
@@ -124,7 +126,10 @@ fn iterate_file() -> TestResult {
     let (file_name, provider_id) = write_events_to_file("IterateFile", 3)?;
 
     let mut kept = Vec::new();
-    for evt in Trace::open_file(&file_name).buffer_count(1).start()? {
+    for evt in Trace::from_file(&file_name)
+        .buffer_count(1)
+        .begin_processing()?
+    {
         let evt = evt?;
         assert!(evt.is_owned());
         kept.push(evt);
@@ -137,7 +142,7 @@ fn iterate_file() -> TestResult {
 #[test]
 fn iterating_by_reference_keeps_the_trace() -> TestResult {
     let (file_name, provider_id) = write_events_to_file("IterateRef", 3)?;
-    let mut trace = Trace::open_file(&file_name).start()?;
+    let mut trace = Trace::from_file(&file_name).begin_processing()?;
     let first = (&mut trace)
         .into_iter()
         .find_map(|evt| evt.ok().and_then(|evt| our_keyword(&evt, &provider_id)));
@@ -155,7 +160,7 @@ fn iterating_by_reference_keeps_the_trace() -> TestResult {
 #[test]
 fn borrowed_file() -> TestResult {
     let (file_name, provider_id) = write_events_to_file("BorrowedFile", 3)?;
-    let mut trace = Trace::open_file(&file_name).start_borrowed()?;
+    let mut trace = Trace::from_file(&file_name).begin_processing_borrowed()?;
     let mut keywords = Vec::new();
     while let Some(evt) = trace.next()? {
         assert!(evt.is_borrowed());
@@ -182,7 +187,7 @@ fn tdh_decodes_owned_events_like_borrowed_ones() -> TestResult {
     }
 
     let (file_name, provider_id) = write_events_to_file("Tdh", 3)?;
-    let mut trace = Trace::open_file(&file_name).start_borrowed()?;
+    let mut trace = Trace::from_file(&file_name).begin_processing_borrowed()?;
     let mut events = Vec::new();
     while let Some(evt) = trace.next()? {
         let expected = event_information(&evt);
@@ -208,7 +213,7 @@ fn tdh_decodes_owned_events_like_borrowed_ones() -> TestResult {
 #[test]
 fn stop_after_file_completes_keeps_queued_events() -> TestResult {
     let (file_name, provider_id) = write_events_to_file("StopAfterComplete", 3)?;
-    let mut trace = Trace::open_file(&file_name).start()?;
+    let mut trace = Trace::from_file(&file_name).begin_processing()?;
     assert_eq!(trace.wait_finished(WAIT), Some(Ok(())));
     trace.stop();
 
@@ -225,25 +230,25 @@ fn stop_after_file_completes_keeps_queued_events() -> TestResult {
 #[test]
 fn stop_file_early() -> TestResult {
     let (file_name, _) = write_events_to_file("StopEarly", 200)?;
-    let open = || Trace::open_file(&file_name).buffer_count(1);
+    let open = || Trace::from_file(&file_name).buffer_count(1);
 
-    let mut owned = open().start()?;
+    let mut owned = open().begin_processing()?;
     assert!(owned.next()?.is_some());
     owned.stop();
     assert!(owned.next()?.is_none());
     owned.stop_and_wait()?;
 
-    let mut borrowed = open().start_borrowed()?;
+    let mut borrowed = open().begin_processing_borrowed()?;
     assert!(borrowed.next()?.is_some());
     borrowed.stop();
     assert!(borrowed.next()?.is_none());
     borrowed.stop_and_wait()?;
 
-    let mut owned = open().start()?;
+    let mut owned = open().begin_processing()?;
     assert!(owned.next()?.is_some());
     owned.stop_and_wait()?;
 
-    let mut borrowed = open().start_borrowed()?;
+    let mut borrowed = open().begin_processing_borrowed()?;
     assert!(borrowed.next()?.is_some());
     borrowed.stop_and_wait()
 }
@@ -253,11 +258,11 @@ fn stop_file_early() -> TestResult {
 fn stop_session_immediately() -> TestResult {
     let session = RealtimeSession::start("StopImmediately")?;
     for _ in 0..20 {
-        Trace::open_session(&session.name)
-            .start()?
+        Trace::from_session(&session.name)
+            .begin_processing()?
             .stop_and_wait()?;
-        Trace::open_session(&session.name)
-            .start_borrowed()?
+        Trace::from_session(&session.name)
+            .begin_processing_borrowed()?
             .stop_and_wait()?;
     }
     Ok(())
@@ -267,18 +272,18 @@ fn stop_session_immediately() -> TestResult {
 // once, so that it can't be missed but loops still end.
 #[test]
 fn missing_session_is_reported_once() -> TestResult {
-    let builder = Trace::open_session("EtwConsumer-Rust-Tests-Missing");
+    let builder = Trace::from_session("EtwConsumer-Rust-Tests-Missing");
 
-    let items: Vec<_> = builder.clone().start()?.into_iter().collect();
+    let items: Vec<_> = builder.clone().begin_processing()?.into_iter().collect();
     assert_eq!(items.len(), 1);
     assert_eq!(*items[0].as_ref().unwrap_err(), not_found());
 
-    let mut owned = builder.clone().start()?;
+    let mut owned = builder.clone().begin_processing()?;
     assert_eq!(owned.next().unwrap_err(), not_found());
     assert!(owned.next()?.is_none());
     assert_eq!(owned.stop_and_wait(), Err(not_found()));
 
-    let mut borrowed = builder.start_borrowed()?;
+    let mut borrowed = builder.begin_processing_borrowed()?;
     assert_eq!(borrowed.next_timeout(WAIT).unwrap_err(), not_found());
     assert!(borrowed.next()?.is_none());
     assert_eq!(borrowed.stop_and_wait(), Err(not_found()));
@@ -286,10 +291,66 @@ fn missing_session_is_reported_once() -> TestResult {
 }
 
 #[test]
+fn connect_realtime_reads_from_the_session() -> TestResult {
+    let session = RealtimeSession::start("Connect")?;
+    let attached = Session::attach(&session.name)?;
+    let mut owned = session.session.connect_realtime().begin_processing()?;
+    let mut borrowed = attached.connect_realtime().begin_processing_borrowed()?;
+    session.write([1]);
+    assert!(session.is_ours(&owned.next()?.expect("the trace is still running")));
+    assert!(session.is_ours(&borrowed.next()?.expect("the trace is still running")));
+
+    // The trace ends with the session.
+    let stopped = attached.connect_realtime();
+    drop(session);
+    while owned.next()?.is_some() {}
+    while borrowed.next()?.is_some() {}
+
+    // A trace can't be opened once the session has stopped, even if it connected beforehand.
+    let err = stopped.begin_processing()?.next().unwrap_err();
+    assert_eq!(err, not_found());
+    let err = attached.connect_realtime().begin_processing().err();
+    assert_eq!(err, Some(not_found()));
+    Ok(())
+}
+
+// Otherwise, ETW says that the session doesn't exist.
+#[test]
+fn connect_realtime_requires_a_realtime_session() -> TestResult {
+    let not_supported = Some(crate::Error::from_win32(ERROR_NOT_SUPPORTED));
+    let name = "EtwConsumer-Rust-Tests-ConnectUnsupported";
+    let file_name = crate::test_util::etl_path("ConnectUnsupported.etl");
+    let file_mode = || SessionBuilder::new_file_mode(name, &file_name, FileMode::Sequential);
+
+    let session = SessionBuilder::new_buffering_mode(name)
+        .replace_existing()
+        .start()?;
+    let result = session.connect_realtime().begin_processing();
+    assert_eq!(result.err(), not_supported);
+
+    let session = file_mode().replace_existing().start()?;
+    let result = session.connect_realtime().begin_processing_borrowed();
+    assert_eq!(result.err(), not_supported);
+
+    let session = file_mode()
+        .realtime_event_delivery()
+        .replace_existing()
+        .start()?;
+    session
+        .connect_realtime()
+        .begin_processing()?
+        .stop_and_wait()
+}
+
+#[test]
 fn invalid_names_are_rejected() {
     for name in ["", "a\0b"] {
-        assert!(Trace::open_file(name).start().is_err());
-        assert!(Trace::open_session(name).start_borrowed().is_err());
+        assert!(Trace::from_file(name).begin_processing().is_err());
+        assert!(
+            Trace::from_session(name)
+                .begin_processing_borrowed()
+                .is_err()
+        );
     }
 }
 
@@ -297,7 +358,7 @@ fn invalid_names_are_rejected() {
 #[test]
 fn borrowed_event_stays_valid() -> TestResult {
     let session = RealtimeSession::start("BorrowedValid")?;
-    let mut trace = Trace::open_session(&session.name).start_borrowed()?;
+    let mut trace = Trace::from_session(&session.name).begin_processing_borrowed()?;
     session.write([1, 2, 3]);
 
     let evt = trace.next()?.expect("the trace is still running");
@@ -324,8 +385,8 @@ fn next_timeout() -> TestResult {
     }
 
     let session = RealtimeSession::start("Timeout")?;
-    let mut owned = Trace::open_session(&session.name).start()?;
-    let mut borrowed = Trace::open_session(&session.name).start_borrowed()?;
+    let mut owned = Trace::from_session(&session.name).begin_processing()?;
+    let mut borrowed = Trace::from_session(&session.name).begin_processing_borrowed()?;
 
     let start = Instant::now();
     assert_times_out(owned.next_timeout(SHORT)?, start);
@@ -345,7 +406,7 @@ fn next_timeout() -> TestResult {
 #[test]
 fn enable_provider_filters_keywords() -> TestResult {
     let session = RealtimeSession::start_with_keywords("Keywords", 0b110)?;
-    let mut trace = Trace::open_session(&session.name).start()?;
+    let mut trace = Trace::from_session(&session.name).begin_processing()?;
     session.write([0b001, 0b010, 0b1000, 0b100]);
     for expected in [0b010, 0b100] {
         assert_eq!(trace.next()?.unwrap().keyword(), expected);
@@ -372,13 +433,13 @@ fn processor_error_ends_the_trace() -> TestResult {
     let expected = Err(crate::Error::from_hresult(E_INVALID_DATA));
     let (file_name, _) = write_events_to_file("ProcessorError", 3)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let trace = Trace::open_file(&file_name).start_with(Failing(tx))?;
+    let trace = Trace::from_file(&file_name).begin_processing_with(Failing(tx))?;
     assert_eq!(rx.recv_timeout(WAIT), Ok(expected));
     assert_eq!(trace.stop_and_wait(), expected);
 
     let session = RealtimeSession::start("ProcessorErrorRealtime")?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let trace = Trace::open_session(&session.name).start_with(Failing(tx))?;
+    let trace = Trace::from_session(&session.name).begin_processing_with(Failing(tx))?;
     session.write([1]);
     assert_eq!(rx.recv_timeout(WAIT), Ok(expected));
     assert_eq!(trace.wait(), expected);
@@ -403,7 +464,7 @@ fn processor_trace_waits_for_the_end() -> TestResult {
     for timeout in [None, Some(WAIT)] {
         let count = Arc::new(AtomicUsize::new(0));
         let processor = Counting(provider_id, count.clone());
-        let mut trace = Trace::open_file(&file_name).start_with(processor)?;
+        let mut trace = Trace::from_file(&file_name).begin_processing_with(processor)?;
         match timeout {
             Some(timeout) => assert_eq!(trace.wait_timeout(timeout), Some(Ok(()))),
             None => trace.wait()?,
@@ -412,8 +473,8 @@ fn processor_trace_waits_for_the_end() -> TestResult {
         assert_eq!(Arc::strong_count(&count), 1);
     }
 
-    let missing = Trace::open_session("EtwConsumer-Rust-Tests-MissingProcessor");
-    let missing = missing.start_with(Counting(provider_id, Arc::default()))?;
+    let missing = Trace::from_session("EtwConsumer-Rust-Tests-MissingProcessor");
+    let missing = missing.begin_processing_with(Counting(provider_id, Arc::default()))?;
     assert_eq!(missing.wait(), Err(not_found()));
     Ok(())
 }
@@ -423,7 +484,7 @@ fn processor_trace_wait_timeout_and_stop() -> TestResult {
     let session = RealtimeSession::start("ProcessorTimeout")?;
     let count = Arc::new(AtomicUsize::new(0));
     let processor = Counting(session.provider_id, count.clone());
-    let mut trace = Trace::open_session(&session.name).start_with(processor)?;
+    let mut trace = Trace::from_session(&session.name).begin_processing_with(processor)?;
 
     let start = Instant::now();
     assert_eq!(trace.wait_timeout(SHORT), None);
@@ -454,7 +515,7 @@ fn processor_panic_is_reported() -> TestResult {
 
     let expected = Err(crate::Error::from_hresult(E_UNEXPECTED));
     let (file_name, _) = write_events_to_file("ProcessorPanic", 1)?;
-    let start = || Trace::open_file(&file_name).start_with(Panicking);
+    let start = || Trace::from_file(&file_name).begin_processing_with(Panicking);
     assert_eq!(start()?.wait(), expected);
     let mut trace: ProcessorTrace = start()?;
     assert_eq!(trace.wait_timeout(WAIT), Some(expected));
@@ -466,14 +527,16 @@ fn processor_panic_is_reported() -> TestResult {
 async fn next_async() -> TestResult {
     let (file_name, provider_id) = write_events_to_file("NextAsync", 3)?;
 
-    let mut owned = Trace::open_file(&file_name).buffer_count(0).start()?;
+    let mut owned = Trace::from_file(&file_name)
+        .buffer_count(0)
+        .begin_processing()?;
     let mut keywords = Vec::new();
     while let Some(evt) = owned.next_async().await? {
         keywords.extend(our_keyword(&evt, &provider_id));
     }
     assert_eq!(keywords, [1, 2, 3]);
 
-    let mut borrowed = Trace::open_file(&file_name).start_borrowed()?;
+    let mut borrowed = Trace::from_file(&file_name).begin_processing_borrowed()?;
     let mut keywords = Vec::new();
     while let Some(evt) = borrowed.next_async().await? {
         let copy = EventRecord::from_serialized(&evt.to_serialized())?;
@@ -482,8 +545,8 @@ async fn next_async() -> TestResult {
     }
     assert_eq!(keywords, [1, 2, 3]);
 
-    let missing = Trace::open_session("EtwConsumer-Rust-Tests-MissingAsync");
-    let mut missing = missing.start_borrowed()?;
+    let missing = Trace::from_session("EtwConsumer-Rust-Tests-MissingAsync");
+    let mut missing = missing.begin_processing_borrowed()?;
     assert_eq!(missing.next_async().await.unwrap_err(), not_found());
     assert!(missing.next_async().await?.is_none());
     Ok(())
@@ -493,8 +556,8 @@ async fn next_async() -> TestResult {
 #[tokio::test]
 async fn next_async_is_cancel_safe() -> TestResult {
     let session = RealtimeSession::start("CancelSafe")?;
-    let mut owned = Trace::open_session(&session.name).start()?;
-    let mut borrowed = Trace::open_session(&session.name).start_borrowed()?;
+    let mut owned = Trace::from_session(&session.name).begin_processing()?;
+    let mut borrowed = Trace::from_session(&session.name).begin_processing_borrowed()?;
     assert!(
         tokio::time::timeout(SHORT, owned.next_async())
             .await
@@ -522,9 +585,9 @@ async fn into_stream() -> TestResult {
     use futures::{StreamExt, TryStreamExt};
 
     let (file_name, provider_id) = write_events_to_file("IntoStream", 3)?;
-    let stream = Trace::open_file(&file_name)
+    let stream = Trace::from_file(&file_name)
         .buffer_count(1)
-        .start()?
+        .begin_processing()?
         .into_stream();
     let events: Vec<_> = stream.try_collect().await?;
     let keywords = events
@@ -532,8 +595,8 @@ async fn into_stream() -> TestResult {
         .filter_map(|evt| our_keyword(evt, &provider_id));
     assert_eq!(keywords.collect::<Vec<_>>(), [1, 2, 3]);
 
-    let missing = Trace::open_session("EtwConsumer-Rust-Tests-MissingStream");
-    let items: Vec<_> = missing.start()?.into_stream().collect().await;
+    let missing = Trace::from_session("EtwConsumer-Rust-Tests-MissingStream");
+    let items: Vec<_> = missing.begin_processing()?.into_stream().collect().await;
     assert_eq!(items.len(), 1);
     assert_eq!(*items[0].as_ref().unwrap_err(), not_found());
     Ok(())

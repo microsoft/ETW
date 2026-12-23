@@ -1,37 +1,13 @@
 use std::borrow::Cow;
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND},
+    Foundation::{ERROR_NOT_SUPPORTED, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND},
     System::Diagnostics::Etw::*,
 };
 use windows_sys::core::GUID;
 
+use crate::consumer::TraceBuilder;
 use crate::name::{NAME_LEN, encode_name};
-
-/// Gets a handle to an already-running ETW session by name.
-///
-/// Dropping the returned handle leaves the session running, since you didn't start it. Call
-/// [`ControlTraceHandle::stop`] to stop it.
-///
-/// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or is
-/// 1024 or more UTF-16 code units long.
-pub fn get_existing_session(session_name: &str) -> Result<ControlTraceHandle, crate::Error> {
-    get_existing_session_encoded(encode_name(session_name)?)
-}
-
-fn get_existing_session_encoded(name: [u16; NAME_LEN]) -> Result<ControlTraceHandle, crate::Error> {
-    let any = CONTROLTRACE_HANDLE { Value: 0 };
-    let properties = control_trace(any, &name, EVENT_TRACE_CONTROL_QUERY)?;
-    Ok(ControlTraceHandle {
-        handle: CONTROLTRACE_HANDLE {
-            // SAFETY: every bit pattern of the union is valid as an integer.
-            Value: unsafe { properties.props.Wnode.Anonymous1.HistoricalContext },
-        },
-        name: Box::new(name),
-        id: properties.props.Wnode.Guid,
-        stop_on_drop: false,
-    })
-}
 
 #[repr(C)]
 struct EventTraceProperties {
@@ -69,15 +45,17 @@ impl EventTraceProperties {
     }
 }
 
-/// A running ETW session.
+/// A running ETW session, which collects events from the providers enabled in it.
 ///
 /// Dropping one returned by [`EtwSessionBuilder::start`] **stops the session**, ignoring any error;
 /// call [`detach`](Self::detach) to leave it running, or [`stop`](Self::stop) to find out whether it
-/// stopped. Dropping one returned by [`get_existing_session`] leaves the session running.
+/// stopped. Dropping one returned by [`attach`](Self::attach) leaves the session running.
+///
+/// To read its events as they arrive, use [`connect_realtime`](Self::connect_realtime).
 ///
 /// Something else can stop the session at any time. After that, everything fails with
 /// `ERROR_WMI_INSTANCE_NOT_FOUND`, even if another session with the same name has started since.
-pub struct ControlTraceHandle {
+pub struct Session {
     // ETW reuses handles as soon as a session stops, which something else can do at any time. So a
     // handle alone could refer to an unrelated session.
     handle: CONTROLTRACE_HANDLE,
@@ -108,7 +86,7 @@ fn guid_bytes(guid: &GUID) -> (u32, u16, u16, [u8; 8]) {
     (guid.data1, guid.data2, guid.data3, guid.data4)
 }
 
-impl Drop for ControlTraceHandle {
+impl Drop for Session {
     fn drop(&mut self) {
         if self.stop_on_drop {
             let _ = self.stop_session();
@@ -183,7 +161,7 @@ impl SessionMode for RealtimeModeSession {}
 // Options only available to file mode sessions
 impl EtwSessionBuilder<FileModeSession> {
     /// Also delivers events to real-time consumers (see
-    /// [`Trace::open_session`](crate::consumer::Trace::open_session)) in addition to writing them to the log file.
+    /// [`Session::connect_realtime`]) in addition to writing them to the log file.
     pub fn realtime_event_delivery(mut self) -> Self {
         self.realtime = true;
         self
@@ -207,7 +185,7 @@ impl SessionBuilder {
     }
 
     /// Creates a builder for a session that only delivers events to real-time consumers (see
-    /// [`Trace::open_session`](crate::consumer::Trace::open_session)), and does not write a log file.
+    /// [`Session::connect_realtime`]), and does not write a log file.
     pub fn new_realtime_mode(session_name: &str) -> EtwSessionBuilder<RealtimeModeSession> {
         let mut builder = EtwSessionBuilder::create(session_name);
         builder.log_file_mode = LogFileMode::RealTime;
@@ -289,9 +267,9 @@ where
     /// is 1024 or more UTF-16 code units long.
     ///
     /// The returned handle **stops the session when dropped**; call
-    /// [`ControlTraceHandle::detach`] to leave it running.
+    /// [`Session::detach`] to leave it running.
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "EtwSessionBuilder"))]
-    pub fn start(self) -> Result<ControlTraceHandle, crate::Error> {
+    pub fn start(self) -> Result<Session, crate::Error> {
         // TODO: Validate
 
         let mut max_file_size = 0;
@@ -362,8 +340,7 @@ where
         unsafe {
             if self.replace_existing {
                 // Ignore errors, so StartTrace reports them.
-                let _ = get_existing_session_encoded(properties.session_name)
-                    .and_then(ControlTraceHandle::stop);
+                let _ = Session::attach_encoded(properties.session_name).and_then(Session::stop);
             }
 
             let ptr = (&raw mut properties).cast();
@@ -372,7 +349,7 @@ where
             if err != ERROR_SUCCESS {
                 Err(crate::Error::from_win32(err))
             } else {
-                Ok(ControlTraceHandle {
+                Ok(Session {
                     handle: session_handle,
                     name: Box::new(properties.session_name),
                     id: properties.props.Wnode.Guid,
@@ -383,7 +360,65 @@ where
     }
 }
 
-impl ControlTraceHandle {
+impl Session {
+    /// Attaches to an already-running ETW session by name.
+    ///
+    /// Dropping the returned `Session` leaves the session running, since you didn't start it. Call
+    /// [`stop`](Self::stop) to stop it.
+    ///
+    /// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or
+    /// is 1024 or more UTF-16 code units long.
+    pub fn attach(session_name: &str) -> Result<Session, crate::Error> {
+        Self::attach_encoded(encode_name(session_name)?)
+    }
+
+    fn attach_encoded(name: [u16; NAME_LEN]) -> Result<Session, crate::Error> {
+        let any = CONTROLTRACE_HANDLE { Value: 0 };
+        let properties = control_trace(any, &name, EVENT_TRACE_CONTROL_QUERY)?;
+        Ok(Session {
+            handle: CONTROLTRACE_HANDLE {
+                // SAFETY: every bit pattern of the union is valid as an integer.
+                Value: unsafe { properties.props.Wnode.Anonymous1.HistoricalContext },
+            },
+            name: Box::new(name),
+            id: properties.props.Wnode.Guid,
+            stop_on_drop: false,
+        })
+    }
+
+    /// Reads this session's events in real time.
+    ///
+    /// The session must deliver events in real time: see [`SessionBuilder::new_realtime_mode`] and
+    /// [`realtime_event_delivery`](EtwSessionBuilder::realtime_event_delivery). If it doesn't,
+    /// opening the trace fails with `ERROR_NOT_SUPPORTED`.
+    ///
+    /// ```no_run
+    /// use etw_helpers::controller::SessionBuilder;
+    ///
+    /// # let provider_id = windows_sys::core::GUID::from_u128(0);
+    /// let session = SessionBuilder::new_realtime_mode("my-session").start()?;
+    /// session.enable_provider(&provider_id, 0xFF, 0)?;
+    ///
+    /// for evt in session.connect_realtime().begin_processing()? {
+    ///     println!("event {}", evt?.id());
+    /// }
+    /// # Ok::<(), etw_helpers::Error>(())
+    /// ```
+    ///
+    /// The trace ends, without an error, when the session stops. That includes when this `Session` is
+    /// dropped, so keep it for as long as you want events.
+    pub fn connect_realtime(&self) -> TraceBuilder {
+        let name = self.query().and_then(|properties| {
+            if properties.props.LogFileMode & EVENT_TRACE_REAL_TIME_MODE == 0 {
+                return Err(crate::Error::from_win32(ERROR_NOT_SUPPORTED));
+            }
+            let name = self.name.split(|c| *c == 0).next();
+            String::from_utf16(name.unwrap_or_default())
+                .map_err(|_| crate::Error::from_hresult(crate::error::E_INVALID_DATA))
+        });
+        TraceBuilder::new(name, false)
+    }
+
     /// Leaves the session running when the handle is dropped, even after this process exits.
     pub fn detach(mut self) -> Self {
         self.stop_on_drop = false;

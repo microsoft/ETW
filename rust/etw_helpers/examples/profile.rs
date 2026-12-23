@@ -17,8 +17,8 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use etw_helpers::consumer::{EventRecord, Trace, TraceBuilder};
-use etw_helpers::controller::{ControlTraceHandle, SessionBuilder};
+use etw_helpers::consumer::{EventRecord, TraceBuilder};
+use etw_helpers::controller::{Session, SessionBuilder};
 use futures::executor::block_on;
 
 const EVENT_BUFFER_COUNT: usize = 64;
@@ -38,7 +38,7 @@ fn event_count() -> usize {
     (env_or("PROFILE_SECONDS", 10) * env_or("PROFILE_EVENTS_PER_SECOND", 50_000)) as usize
 }
 
-fn start_session(name: &str) -> Result<(ControlTraceHandle, Provider), etw_helpers::Error> {
+fn start_session(name: &str) -> Result<(Session, Provider), etw_helpers::Error> {
     let provider = Box::pin(tracelogging_dynamic::Provider::new(
         "etw_helpers_profile",
         &tracelogging_dynamic::Provider::options(),
@@ -69,7 +69,7 @@ fn start_session(name: &str) -> Result<(ControlTraceHandle, Provider), etw_helpe
 // reader still waiting for events. Returns how many events the session lost.
 fn spawn_writer(
     provider: Provider,
-    session: ControlTraceHandle,
+    session: Session,
     count: usize,
     done_rx: mpsc::Receiver<()>,
 ) -> JoinHandle<Result<u32, etw_helpers::Error>> {
@@ -136,9 +136,9 @@ fn run(
     let count = event_count();
     let (session, provider) = start_session(SESSION_NAME)?;
     let (done_tx, done_rx) = mpsc::channel();
+    let trace = session.connect_realtime().buffer_count(EVENT_BUFFER_COUNT);
     let writer = spawn_writer(provider, session, count, done_rx);
 
-    let trace = Trace::open_session(SESSION_NAME).buffer_count(EVENT_BUFFER_COUNT);
     let received = read(trace, count)?;
 
     let _ = done_tx.send(());
@@ -150,15 +150,15 @@ fn run(
 #[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() -> Result<(), etw_helpers::Error> {
     run("sync  owned", |trace, count| {
-        read_events!(trace.start(), count, next)
+        read_events!(trace.begin_processing(), count, next)
     })?;
     run("sync  borrowed", |trace, count| {
-        read_events!(trace.start_borrowed(), count, next)
+        read_events!(trace.begin_processing_borrowed(), count, next)
     })?;
     run("async owned", |trace, count| {
-        block_on(async { read_events!(trace.start(), count, next_async.await) })
+        block_on(async { read_events!(trace.begin_processing(), count, next_async.await) })
     })?;
     run("async borrowed", |trace, count| {
-        block_on(async { read_events!(trace.start_borrowed(), count, next_async.await) })
+        block_on(async { read_events!(trace.begin_processing_borrowed(), count, next_async.await) })
     })
 }

@@ -25,7 +25,9 @@ fn main() -> Result<(), etw_helpers::Error> {
 fn read_owned_events() -> Result<(), etw_helpers::Error> {
     // Open the log file and start reading it on a background thread, which queues up to 1024 events
     // (the default). The thread stops when the trace is dropped.
-    let trace = Trace::open_file(FILE_NAME).buffer_count(1024).start()?;
+    let trace = Trace::from_file(FILE_NAME)
+        .buffer_count(1024)
+        .begin_processing()?;
 
     let mut count = 0;
     let mut largest: Option<EventRecord<'static>> = None;
@@ -54,7 +56,7 @@ fn read_owned_events() -> Result<(), etw_helpers::Error> {
 /// waits while you handle each one. For typical small events that's slower than copying them, so only
 /// opt in to it if your events are large.
 fn read_borrowed_events() -> Result<(), etw_helpers::Error> {
-    let mut trace = Trace::open_file(FILE_NAME).start_borrowed()?;
+    let mut trace = Trace::from_file(FILE_NAME).begin_processing_borrowed()?;
 
     let mut count = 0;
     let mut kept = Vec::new();
