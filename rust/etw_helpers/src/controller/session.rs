@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
-use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Diagnostics::Etw::*};
-use windows_sys::core::PCWSTR;
+use windows_sys::Win32::{
+    Foundation::{ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND},
+    System::Diagnostics::Etw::*,
+};
+use windows_sys::core::GUID;
 
 use crate::name::{NAME_LEN, encode_name};
 
@@ -13,30 +16,21 @@ use crate::name::{NAME_LEN, encode_name};
 /// Fails with `ERROR_INVALID_PARAMETER` if `session_name` is empty, contains a nul character, or is
 /// 1024 or more UTF-16 code units long.
 pub fn get_existing_session(session_name: &str) -> Result<ControlTraceHandle, crate::Error> {
-    let session_name = encode_name(session_name)?;
-    wsz_get_existing_session(session_name.as_ptr())
+    get_existing_session_encoded(encode_name(session_name)?)
 }
 
-fn wsz_get_existing_session(wsz_session_name: PCWSTR) -> Result<ControlTraceHandle, crate::Error> {
-    unsafe {
-        let mut properties = EventTraceProperties::empty_for_query();
-        let err = ControlTraceW(
-            CONTROLTRACE_HANDLE { Value: 0 },
-            wsz_session_name,
-            (&raw mut properties).cast(),
-            EVENT_TRACE_CONTROL_QUERY,
-        );
-        if err != ERROR_SUCCESS {
-            Err(crate::Error::from_win32(err))
-        } else {
-            Ok(ControlTraceHandle {
-                handle: CONTROLTRACE_HANDLE {
-                    Value: properties.props.Wnode.Anonymous1.HistoricalContext,
-                },
-                stop_on_drop: false,
-            })
-        }
-    }
+fn get_existing_session_encoded(name: [u16; NAME_LEN]) -> Result<ControlTraceHandle, crate::Error> {
+    let any = CONTROLTRACE_HANDLE { Value: 0 };
+    let properties = control_trace(any, &name, EVENT_TRACE_CONTROL_QUERY)?;
+    Ok(ControlTraceHandle {
+        handle: CONTROLTRACE_HANDLE {
+            // SAFETY: every bit pattern of the union is valid as an integer.
+            Value: unsafe { properties.props.Wnode.Anonymous1.HistoricalContext },
+        },
+        name: Box::new(name),
+        id: properties.props.Wnode.Guid,
+        stop_on_drop: false,
+    })
 }
 
 #[repr(C)]
@@ -47,6 +41,15 @@ struct EventTraceProperties {
 }
 
 impl EventTraceProperties {
+    fn statistics(&self) -> SessionStatistics {
+        SessionStatistics {
+            events_lost: self.props.EventsLost,
+            buffers_written: self.props.BuffersWritten,
+            log_buffers_lost: self.props.LogBuffersLost,
+            real_time_buffers_lost: self.props.RealTimeBuffersLost,
+        }
+    }
+
     // Byte offsets of the inline name buffers, as ETW expects in LoggerNameOffset/LogFileNameOffset
     const SESSION_NAME_OFFSET: u32 =
         std::mem::offset_of!(EventTraceProperties, session_name) as u32;
@@ -71,15 +74,44 @@ impl EventTraceProperties {
 /// Dropping one returned by [`EtwSessionBuilder::start`] **stops the session**, ignoring any error;
 /// call [`detach`](Self::detach) to leave it running, or [`stop`](Self::stop) to find out whether it
 /// stopped. Dropping one returned by [`get_existing_session`] leaves the session running.
+///
+/// Something else can stop the session at any time. After that, everything fails with
+/// `ERROR_WMI_INSTANCE_NOT_FOUND`, even if another session with the same name has started since.
 pub struct ControlTraceHandle {
+    // ETW reuses handles as soon as a session stops, which something else can do at any time. So a
+    // handle alone could refer to an unrelated session.
     handle: CONTROLTRACE_HANDLE,
+    // ETW rejects a handle that doesn't match the name passed with it.
+    name: Box<[u16; NAME_LEN]>,
+    // Unique to each session, unlike the name and handle of one that has been restarted.
+    id: GUID,
     stop_on_drop: bool,
+}
+
+// Queries or stops the session that has this handle and name, or only this name if the handle is 0.
+fn control_trace(
+    handle: CONTROLTRACE_HANDLE,
+    name: &[u16; NAME_LEN],
+    code: EVENT_TRACE_CONTROL,
+) -> Result<EventTraceProperties, crate::Error> {
+    let mut properties = EventTraceProperties::empty_for_query();
+    // SAFETY: `name` is nul-terminated, and `properties` holds its own size and name offsets.
+    let err = unsafe { ControlTraceW(handle, name.as_ptr(), (&raw mut properties).cast(), code) };
+    if err != ERROR_SUCCESS {
+        return Err(crate::Error::from_win32(err));
+    }
+    Ok(properties)
+}
+
+// windows-sys GUIDs don't implement `PartialEq`.
+fn guid_bytes(guid: &GUID) -> (u32, u16, u16, [u8; 8]) {
+    (guid.data1, guid.data2, guid.data3, guid.data4)
 }
 
 impl Drop for ControlTraceHandle {
     fn drop(&mut self) {
         if self.stop_on_drop {
-            let _ = self.control(EVENT_TRACE_CONTROL_STOP);
+            let _ = self.stop_session();
         }
     }
 }
@@ -330,7 +362,7 @@ where
         unsafe {
             if self.replace_existing {
                 // Ignore errors, so StartTrace reports them.
-                let _ = wsz_get_existing_session(properties.session_name.as_ptr())
+                let _ = get_existing_session_encoded(properties.session_name)
                     .and_then(ControlTraceHandle::stop);
             }
 
@@ -342,6 +374,8 @@ where
             } else {
                 Ok(ControlTraceHandle {
                     handle: session_handle,
+                    name: Box::new(properties.session_name),
+                    id: properties.props.Wnode.Guid,
                     stop_on_drop: true,
                 })
             }
@@ -359,34 +393,28 @@ impl ControlTraceHandle {
     /// Stops the session, whether or not dropping the handle would. Returns its final statistics.
     pub fn stop(self) -> Result<SessionStatistics, crate::Error> {
         // Either way, there's no point in trying again when dropped.
-        self.detach().control(EVENT_TRACE_CONTROL_STOP)
+        self.detach().stop_session()
     }
 
     /// Gets the session's statistics so far, such as how many events it has lost.
     pub fn statistics(&self) -> Result<SessionStatistics, crate::Error> {
-        self.control(EVENT_TRACE_CONTROL_QUERY)
+        Ok(self.query()?.statistics())
     }
 
-    fn control(&self, code: EVENT_TRACE_CONTROL) -> Result<SessionStatistics, crate::Error> {
-        let mut properties = EventTraceProperties::empty_for_query();
-        // SAFETY: `props` starts an `EventTraceProperties`, whose size and name offsets it holds.
-        let err = unsafe {
-            ControlTraceW(
-                self.handle,
-                std::ptr::null(),
-                (&raw mut properties).cast(),
-                code,
-            )
-        };
-        if err != ERROR_SUCCESS {
-            return Err(crate::Error::from_win32(err));
+    fn stop_session(&self) -> Result<SessionStatistics, crate::Error> {
+        self.query()?;
+        let properties = control_trace(self.handle, &self.name, EVENT_TRACE_CONTROL_STOP)?;
+        Ok(properties.statistics())
+    }
+
+    // Gets the session's properties, after checking that it's still the same session. Everything that
+    // uses `handle` must call this first.
+    fn query(&self) -> Result<EventTraceProperties, crate::Error> {
+        let properties = control_trace(self.handle, &self.name, EVENT_TRACE_CONTROL_QUERY)?;
+        if guid_bytes(&properties.props.Wnode.Guid) != guid_bytes(&self.id) {
+            return Err(crate::Error::from_win32(ERROR_WMI_INSTANCE_NOT_FOUND));
         }
-        Ok(SessionStatistics {
-            events_lost: properties.props.EventsLost,
-            buffers_written: properties.props.BuffersWritten,
-            log_buffers_lost: properties.props.LogBuffersLost,
-            real_time_buffers_lost: properties.props.RealTimeBuffersLost,
-        })
+        Ok(properties)
     }
 
     /// Enables the provider with GUID `provider_id` in this session, for events at or below
@@ -396,10 +424,11 @@ impl ControlTraceHandle {
     /// Enabling a provider again replaces its level and keywords.
     pub fn enable_provider(
         &self,
-        provider_id: &windows_sys::core::GUID,
+        provider_id: &GUID,
         level: u8,
         keywords: u64,
     ) -> Result<(), crate::Error> {
+        self.query()?;
         unsafe {
             let err = EnableTraceEx2(
                 self.handle,
@@ -420,10 +449,8 @@ impl ControlTraceHandle {
     }
 
     /// Disables the provider with GUID `provider_id` in this session.
-    pub fn disable_provider(
-        &self,
-        provider_id: &windows_sys::core::GUID,
-    ) -> Result<(), crate::Error> {
+    pub fn disable_provider(&self, provider_id: &GUID) -> Result<(), crate::Error> {
+        self.query()?;
         unsafe {
             let err = EnableTraceEx2(
                 self.handle,

@@ -55,3 +55,33 @@ fn dropping_an_attached_or_detached_handle_leaves_the_session_running()
     assert!(!is_running(NAME));
     Ok(())
 }
+
+// ETW reuses a stopped session's handle, usually for the next session to start.
+#[test]
+fn stale_session_does_not_affect_other_sessions() -> Result<(), etw_helpers::Error> {
+    const STALE: &str = "EtwSession-Rust-Tests-Stale";
+    const OTHER: &str = "EtwSession-Rust-Tests-Other";
+    let not_found = Some(etw_helpers::Error::from_win32(ERROR_WMI_INSTANCE_NOT_FOUND));
+    let start = |name| {
+        SessionBuilder::new_realtime_mode(name)
+            .replace_existing()
+            .start()
+    };
+
+    // Assigning drops the old session after the new one, with the same name, has started.
+    let mut session = start(STALE)?;
+    for _ in 0..3 {
+        session = start(STALE)?;
+        session.statistics()?;
+    }
+
+    get_existing_session(STALE)?.stop()?;
+    let other = start(OTHER)?;
+    let provider = windows_sys::core::GUID::from_u128(0x7e8f0fd3_9a0c_4a53_8a6f_6a7f5d0f3a11);
+    assert_eq!(session.statistics().err(), not_found);
+    assert_eq!(session.enable_provider(&provider, 0xFF, 0).err(), not_found);
+    assert_eq!(session.disable_provider(&provider).err(), not_found);
+    drop(session);
+    other.statistics()?;
+    Ok(())
+}
