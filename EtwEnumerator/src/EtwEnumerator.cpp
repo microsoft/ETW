@@ -136,8 +136,8 @@ EtwEnumerator::EtwEnumerator(
     , m_pbDataEnd()
     , m_pbDataNext()
     , m_pbCooked()
-    , m_cbCooked()
     , m_cbRaw()
+    , m_cbCooked()
     , m_cookedInType()
     , m_cbElement()
     , m_stackTop()
@@ -1315,7 +1315,9 @@ EtwEnumerator::StartValue() noexcept
 
         if (CurrentPropertyLength(&propertyLength))
         {
-            m_cbRaw = m_cbCooked = 2u * propertyLength;
+            // If m_cbCooked is truncated, m_cbRaw is out of bounds.
+            m_cbRaw = 2u * propertyLength;
+            m_cbCooked = static_cast<USHORT>(m_cbRaw);
         }
         else
         {
@@ -1410,9 +1412,17 @@ EtwEnumerator::StartValue() noexcept
         }
         else
         {
-            m_pbCooked = m_pbDataNext + 4;
-            m_cbCooked = *reinterpret_cast<UINT16 const UNALIGNED*>(m_pbDataNext);
-            m_cbRaw = static_cast<USHORT>(m_cbCooked + 4);
+            UINT32 const cbData = *reinterpret_cast<UINT32 const UNALIGNED*>(m_pbDataNext);
+            if (cbRemaining - 4u < cbData)
+            {
+                m_cbRaw = MAXUINT32; // Out of bounds. Avoid overflow in cbData + 4.
+            }
+            else
+            {
+                m_pbCooked = m_pbDataNext + 4;
+                m_cbCooked = static_cast<USHORT>(cbData);
+                m_cbRaw = cbData + 4u;
+            }
         }
         break;
 
@@ -1458,7 +1468,7 @@ EtwEnumerator::StartValue() noexcept
         {
             m_pbCooked += propertyLength;
             m_cbCooked = 8u + (m_pbDataNext[propertyLength + 1u] * 4u);
-            m_cbRaw = static_cast<USHORT>(propertyLength + m_cbCooked);
+            m_cbRaw = static_cast<UINT32>(propertyLength) + m_cbCooked;
         }
         break;
 
@@ -1510,7 +1520,7 @@ EtwEnumerator::StartValueCounted() noexcept
     {
         m_pbCooked = m_pbDataNext + 2;
         m_cbCooked = m_pbDataNext[0] | (static_cast<unsigned>(m_pbDataNext[1]) << 8);
-        m_cbRaw = static_cast<USHORT>(m_cbCooked + 2);
+        m_cbRaw = m_cbCooked + 2u;
     }
 }
 
@@ -1526,7 +1536,7 @@ EtwEnumerator::StartValueReversedCounted() noexcept
     {
         m_pbCooked = m_pbDataNext + 2;
         m_cbCooked = (static_cast<unsigned>(m_pbDataNext[0]) << 8) | m_pbDataNext[1];
-        m_cbRaw = static_cast<USHORT>(m_cbCooked + 2);
+        m_cbRaw = m_cbCooked + 2u;
     }
 }
 

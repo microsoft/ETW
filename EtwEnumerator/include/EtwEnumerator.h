@@ -1510,8 +1510,8 @@ private:
 
     BYTE const* m_pbDataNext;
     BYTE const* m_pbCooked;
+    UINT32 m_cbRaw; // Relative to m_pbDataNext. Wider than USHORT so that it can't wrap before it is validated.
     USHORT m_cbCooked;
-    USHORT m_cbRaw; // Relative to m_pbDataNext
     USHORT m_cookedInType;
     USHORT m_cbElement;  // 0 if item is complex.
     StackEntry m_stackTop;

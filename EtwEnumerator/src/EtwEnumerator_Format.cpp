@@ -1039,6 +1039,8 @@ public:
             else if (szFormat[iFormat] == '*')
             {
                 iFormat += 1; // Ignore precision '*'
+                m_copied = m_copiedBeforePrecision; // Discard '.', since "%.s" means "%.0s".
+                m_copiedBeforePrecision = 0;
             }
         }
 
@@ -1456,7 +1458,9 @@ public:
                     m_enum.m_cbCooked,
                     static_cast<_TDH_IN_TYPE>(m_enum.m_cookedInType),
                     static_cast<_TDH_OUT_TYPE>(epi.nonStructType.OutType),
-                    m_enum.TeiString(epi.nonStructType.MapNameOffset));
+                    0 != (epi.Flags & PropertyHasCustomSchema)
+                    ? nullptr // MapNameOffset is actually CustomSchemaOffset.
+                    : m_enum.TeiString(epi.nonStructType.MapNameOffset));
 
                 m_enum.MoveNext();
                 if (m_enum.m_lastError != ERROR_SUCCESS)
@@ -3579,7 +3583,6 @@ EtwEnumerator::AddValue(
         break;
 
     case TDH_INTYPE_HEXINT32:
-    DefaultHEXINT32:
         if (cbData != 4)
         {
             m_lastError = ERROR_INVALID_PARAMETER;
@@ -3588,6 +3591,7 @@ EtwEnumerator::AddValue(
         else switch (outType)
         {
         default:
+        DefaultHEXINT32:
             m_lastError = AppendPrintf(output, L"0x%X", *static_cast<UINT32 const UNALIGNED*>(pData));
             type = ValueType_JsonCleanString;
             break;
