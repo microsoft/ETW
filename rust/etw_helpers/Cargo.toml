@@ -1,0 +1,41 @@
+[package]
+name = "etw_helpers"
+version = "0.1.0"
+edition = "2024"
+resolver = "3"
+license = "MIT"
+rust-version = "1.95"
+authors = ["Kyle Sabo", "Microsoft"]
+repository = "https://github.com/microsoft/etw"
+
+[features]
+default = []
+# `Trace::into_stream`. The other async methods don't need it.
+futures = ["dep:futures-core"]
+# Profiling with hotpath-rs (https://hotpath.rs). Without this feature, the hotpath dependency isn't included at all.
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+
+[dependencies]
+futures-core = {version="0.3", default-features = false, optional=true}
+hotpath = {version="0.34", optional=true}
+windows-sys = { version = "0.101", features = ["Win32_System_Diagnostics_Etw", "Win32_Foundation", "Win32_System_Time", "Win32_System_Threading", "Win32_System_Performance"] }
+
+[dev-dependencies]
+tokio = {version="1.0", features=["full"]}
+tracelogging = ">= 1.2.4"
+tracelogging_dynamic = ">= 1.2.4"
+futures = {version="0.3"}
+
+[[example]]
+name = "profile"
+
+[[example]]
+name = "basic_sync"
+
+[[example]]
+name = "basic_async"
+required-features = ["futures"]
+
+[[example]]
+name = "basic_realtime"
